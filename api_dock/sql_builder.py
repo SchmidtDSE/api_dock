@@ -11,8 +11,10 @@ License: BSD 3-Clause
 #
 # IMPORTS
 #
+import dataclasses
+import logging
 import re
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from api_dock.database_config import (
     ALL_SCHEMAS,
@@ -25,6 +27,7 @@ from api_dock.database_config import (
     route_templates,
     SCHEMA_SEPARATOR,
 )
+from api_dock.lookups import KEY_DATABASE_PARAMS, LookupSpec
 from api_dock.sql_template_check import QUOTED_VARIABLE_PATTERN
 from api_dock.types import SqlContext, TableReference
 
@@ -102,6 +105,8 @@ APPEND_VALUE_PATTERN: re.Pattern = re.compile(
 # that fires but resolves to an empty base SQL).
 _NO_MATCH: Any = object()
 
+logger = logging.getLogger(__name__)
+
 
 #
 # PUBLIC
@@ -128,6 +133,29 @@ class SqlSelectionError(Exception):
         self.response = response
         self.status_code = int(response.get("http_status", 400))
         super().__init__(str(response.get("error", "No matching query configuration")))
+
+
+class KeyedTableError(Exception):
+    """A request can't read a keyed table.
+
+    Not a ValueError, which callers turn into a 500.
+
+    Attributes:
+        status_code: HTTP status: 400 (a key value is missing), 404 (no row
+            for the key values) or 503 (the lookup has no rows yet).
+        message: The response's error message.
+    """
+
+    def __init__(self, status_code: int, message: str) -> None:
+        """Initialize the error.
+
+        Args:
+            status_code: HTTP status code.
+            message: The response's error message.
+        """
+        self.status_code = status_code
+        self.message = message
+        super().__init__(message)
 
 
 def build_sql_query(
@@ -172,6 +200,7 @@ def build_sql_query(
             bound ``{{var}}`` has no value, or an ``sql_append`` value fails the
             allowed-character check.
         SqlSelectionError: If an sql selector matches no branch.
+        KeyedTableError: If a keyed table has no row for the request.
     """
     sql_query, values, _ = build_sql_query_with_tables(
         route_config, database_config, path_params, query_params, cookies,
@@ -197,6 +226,11 @@ def build_sql_query_with_tables(
     ``[[...]]`` reference, so the caller can set up storage authentication and
     create views for ``[[schema.table]]`` references before executing.
 
+    A keyed table reads the URI from its lookup's row for this request. The
+    key values come from the path and query (a query value wins) and from
+    ``self.*`` (always wins). This happens only if the SQL that runs reads the
+    table.
+
     Args:
         route_config: Route configuration dictionary with sql and query_params.
         database_config: Database configuration dictionary with tables definitions.
@@ -220,18 +254,13 @@ def build_sql_query_with_tables(
             ``source_columns`` is invalid, or an ``sql_append`` value fails the
             allowed-character check.
         SqlSelectionError: If an sql selector matches no branch.
+        KeyedTableError: If a keyed table has no row for the request.
     """
     table_refs: Dict[str, TableReference] = {}
     if context is None:
         context = SqlContext()
     source_columns = _normalize_source_columns(route_config.get(SOURCE_COLUMNS_KEY))
-
-    def expand_tables(text: str) -> str:
-        """Expand [[...]] table references, recording each referenced table."""
-        return _substitute_table_references(
-            text, database_config, shared_config, table_refs, context, source_columns
-        )
-
+    self_params = _self_params(database_config, context)
     if path_params is None:
         path_params = {}
     if query_params is None:
@@ -240,6 +269,16 @@ def build_sql_query_with_tables(
         cookies = {}
     if multi_query_params is None:
         multi_query_params = {}
+    # self.* values come last: a request value with the same name must not
+    # select another database/version's row.
+    key_values = {**path_params, **query_params, **self_params}
+
+    def expand_tables(text: str) -> str:
+        """Expand [[...]] table references, recording each referenced table."""
+        return _substitute_table_references(
+            text, database_config, shared_config, table_refs, context, source_columns,
+            key_values=key_values,
+        )
 
     # Resolve the base SQL via the selector. ``sql`` may be a plain string or a
     # rule-list decision tree; selection is driven by path, query, and cookie
@@ -252,7 +291,6 @@ def build_sql_query_with_tables(
     sql_template = _resolve_named_query(sql_template, database_config)
 
     params = _substitution_params(route_config, path_params, query_params, cookies)
-    self_params = _self_params(database_config, context)
     params.update(self_params)
 
     # Each piece is bound on its own and pieces are joined in the order they
@@ -276,6 +314,7 @@ def build_sql_query_with_tables(
     if post_where:
         sql_query += ' ' + ' '.join(post_where)
 
+    _refuse_unfilled_keyed_tables(table_refs)
     return (sql_query, values, list(table_refs.values()))
 
 
@@ -429,6 +468,51 @@ def route_tables(
             route_config.get(SOURCE_COLUMNS_KEY),
         ))
     return tables
+
+
+def check_keyed_route(
+        route_config: Dict[str, Any],
+        database_config: Dict[str, Any],
+        shared_config: Optional[Dict[str, Any]],
+        schema_groups: Optional[Dict[str, List[str]]],
+        lookup_specs: Dict[str, LookupSpec],
+        versioned: bool) -> None:
+    """Check that a route that reads a keyed table can get each key value.
+
+    Each keyed table must name a keyed lookup. Each ``param`` of the key must
+    be a path variable of the route, a query param of the route (with the
+    shared ones), or a ``self.*`` value (``self.schema`` only if the
+    database/version has a ``schema``, ``self.version`` only if the database
+    is versioned; a request param of the same name does not count). A query
+    param that is a key param must not have a ``default``, because a default
+    does not supply a key value.
+
+    Args:
+        route_config: Route configuration, merged with top-level query_params.
+        database_config: The version database configuration.
+        shared_config: The shared ``database`` mapping, or None.
+        schema_groups: The shared ``schema_groups`` mapping, or None.
+        lookup_specs: The defined lookups.
+        versioned: Whether the database has versions.
+
+    Raises:
+        ValueError: If a keyed table's ``lookup`` is not the name of a keyed
+            lookup, or a key param has no source in the route, or has a default.
+    """
+    params = _query_param_configs(route_config)
+    request_names = _route_variables(route_config.get("route", "")).union(params)
+    for table in route_tables(route_config, database_config, shared_config, schema_groups):
+        if not table.is_keyed:
+            continue
+        spec = _keyed_spec(table, lookup_specs)
+        where = f"keyed table '{table.name}' (lookup '{table.lookup}')"
+        for _, param in spec.key:
+            problem = _missing_key_param(param, request_names, database_config, versioned)
+            if problem:
+                raise ValueError(f"reads {where}, whose key needs '{param}': {problem}")
+            if "default" in params.get(param, {}):
+                raise ValueError(f"query param '{param}' is a key of {where}, so it can't have a "
+                                 "default (a default does not supply a key value)")
 
 
 def route_engine(
@@ -808,7 +892,8 @@ def _substitute_table_references(
         shared_config: Optional[Dict[str, Any]] = None,
         collected: Optional[Dict[str, TableReference]] = None,
         context: Optional[SqlContext] = None,
-        source_columns: Optional[List[Tuple[str, str]]] = None) -> str:
+        source_columns: Optional[List[Tuple[str, str]]] = None,
+        key_values: Optional[Dict[str, str]] = None) -> str:
     """Substitute [[table_name]] references with table file paths in FROM clauses.
 
     Unqualified tables (version ``tables``, the version's shared schema, or
@@ -829,6 +914,7 @@ def _substitute_table_references(
             keyed by its SQL name.
         context: Request context for union references, or None.
         source_columns: Normalized (fact, column) pairs added to union rows.
+        key_values: The request's values, for the keys of keyed tables.
 
     Returns:
         SQL with table references substituted.
@@ -836,6 +922,7 @@ def _substitute_table_references(
     Raises:
         ValueError: If a referenced table is not defined in config, or a union
             reference is used outside FROM/JOIN.
+        KeyedTableError: If a keyed table has no row for the request.
     """
     # Find all [[table_name]] references
     table_pattern = r'\[\[([^\]]+)\]\]'
@@ -855,8 +942,11 @@ def _substitute_table_references(
             union_sql, used_members = _render_union(
                 members, exclude_self, database_config, context, source_columns or []
             )
-            if collected is not None:
-                for member in used_members:
+            for member in used_members:
+                if member.is_keyed:
+                    raise ValueError(f"[[{table_name}]] includes keyed table '{member.sql_name}', "
+                                     "and a union can't read keyed tables")
+                if collected is not None:
                     collected.setdefault(member.sql_name, member)
             return union_sql
 
@@ -864,6 +954,7 @@ def _substitute_table_references(
 
         if reference is None:
             raise ValueError(f"Table '{table_name}' not found in database configuration")
+        reference = _keyed_reference(reference, context, key_values or {})
         if collected is not None:
             collected.setdefault(reference.sql_name, reference)
 
@@ -873,15 +964,166 @@ def _substitute_table_references(
             # Full reference for FROM/JOIN clauses
             if reference.qualified:
                 return reference.sql_name
-            if reference.is_postgres:
-                return f"{duckdb_table_source(reference)} AS {reference.name}"
-            return f"'{reference.uri}' AS {reference.name}"
+            return f"{duckdb_table_source(reference)} AS {reference.name}"
         else:
             # Just the table name (alias) for other contexts like SELECT
             return reference.name
 
     result_sql = re.sub(table_pattern, replace_table_reference, sql)
     return result_sql
+
+
+def _keyed_reference(reference: TableReference, context: Optional[SqlContext],
+                     key_values: Dict[str, str]) -> TableReference:
+    """Give a keyed table the URI from its lookup's row for the request.
+
+    Args:
+        reference: The resolved table.
+        context: Request context with the lookup rows, or None.
+        key_values: The request's path, query and ``self.*`` values.
+
+    Returns:
+        The table with the row's URI; outside a request (the context has no
+        lookup rows), the table with a placeholder URI if the context asks for
+        one, else unchanged. A table that is not keyed is unchanged.
+
+    Raises:
+        KeyedTableError: If a key value is missing (400), the lookup has no
+            rows yet (503), or no row has the key values (404).
+    """
+    if not reference.is_keyed or context is None:
+        return reference
+    if context.lookup_results is None:
+        if context.keyed_placeholders:
+            return dataclasses.replace(reference, uri=_keyed_placeholder(reference, context))
+        return reference
+    name = reference.lookup
+    values = []
+    for _, param in context.lookup_specs[name].key:
+        if param not in key_values:
+            raise KeyedTableError(400, f"Required parameter '{param}' is missing")
+        values.append(key_values[param])
+    result = context.lookup_results.get(name)
+    if result is None or result.rows is None:
+        logger.warning("Keyed table '%s' can't be read: lookup '%s' has no rows yet (%s)",
+                       reference.name, name, getattr(result, "error", None) or "not run")
+        raise KeyedTableError(503, "Database unavailable")
+    uri = (result.index or {}).get(tuple(values))
+    if uri is None:
+        raise KeyedTableError(404, "Not found")
+    return dataclasses.replace(reference, uri=uri)
+
+
+def _keyed_placeholder(reference: TableReference, context: SqlContext) -> str:
+    """Write what a keyed table reads, for ``api-dock describe``.
+
+    Args:
+        reference: A keyed table.
+        context: Request context with the lookup specs.
+
+    Returns:
+        E.g. ``<site_files row for site_id, day>``; just ``<site_files row>``
+        if the lookup is not defined (the startup checks report that).
+    """
+    spec = context.lookup_specs.get(reference.lookup)
+    if spec is None:
+        return f"<{reference.lookup} row>"
+    return f"<{reference.lookup} row for {', '.join(param for _, param in spec.key)}>"
+
+
+def _refuse_unfilled_keyed_tables(tables: Dict[str, TableReference]) -> None:
+    """Refuse SQL that reads a keyed table outside a request (it has no URI there).
+
+    Args:
+        tables: The tables the SQL reads.
+
+    Raises:
+        ValueError: If a keyed table has no URI.
+    """
+    for table in tables.values():
+        if table.is_keyed and not table.uri:
+            raise ValueError(f"keyed table '{table.name}' reads the row for each request's key "
+                             "values, so it can only be read in a request")
+
+
+def _query_param_configs(route_config: Dict[str, Any]) -> Dict[str, Any]:
+    """A route's query params by name.
+
+    Each entry is ``{name: config}``: the route checks that run first make
+    sure of this shape.
+
+    Args:
+        route_config: Route configuration, merged with top-level query_params.
+
+    Returns:
+        Param name -> its config.
+    """
+    return {name: config for item in route_config.get("query_params") or []
+            for name, config in item.items()}
+
+
+def _keyed_spec(table: TableReference, lookup_specs: Dict[str, LookupSpec]) -> LookupSpec:
+    """The keyed lookup that a keyed table names.
+
+    Args:
+        table: A keyed table (its definition has ``lookup``).
+        lookup_specs: The defined lookups.
+
+    Returns:
+        The lookup's spec.
+
+    Raises:
+        ValueError: If ``lookup`` is not the name of a defined lookup with a ``key``.
+    """
+    name = table.lookup
+    if not isinstance(name, str) or not name:
+        raise ValueError(f"keyed table '{table.name}': 'lookup' must name a keyed lookup, "
+                         f"got {name!r}")
+    spec = lookup_specs.get(name)
+    if spec is None:
+        raise ValueError(f"keyed table '{table.name}': '{name}' is not a defined lookup")
+    if not spec.key:
+        raise ValueError(f"keyed table '{table.name}': lookup '{name}' has no 'key'")
+    return spec
+
+
+def _missing_key_param(param: str, request_names: Set[str],
+                       database_config: Dict[str, Any], versioned: bool) -> Optional[str]:
+    """Say why a route can't get the value of a key param, if it can't.
+
+    A ``self.*`` value always replaces a request value of the same name, so
+    only the database/version can supply it: ``self.schema`` needs a
+    ``schema``, and ``self.version`` needs a versioned database. Any other
+    param must be a path variable or a query param of the route.
+
+    Args:
+        param: The key param.
+        request_names: The route's path variables and query params.
+        database_config: The version database configuration.
+        versioned: Whether the database has versions.
+
+    Returns:
+        Why the value is missing, or None if the route can get it.
+    """
+    if param == f"{SELF_PARAM_PREFIX}schema" and not database_config.get(DATABASE_SCHEMA_KEY):
+        return f"this database/version has no '{DATABASE_SCHEMA_KEY}'"
+    if param == f"{SELF_PARAM_PREFIX}version" and not versioned:
+        return "this database is not versioned"
+    if param not in KEY_DATABASE_PARAMS and param not in request_names:
+        return f"make '{param}' a path variable or a query param"
+    return None
+
+
+def _route_variables(route: str) -> Set[str]:
+    """The path variables of a route pattern (``sites/{{site_id}}/``).
+
+    Args:
+        route: The route pattern.
+
+    Returns:
+        The variable names.
+    """
+    return {name.strip() for name in VARIABLE_PATTERN.findall(route)}
 
 
 def _postgres_table_sql(reference: TableReference, in_from_clause: bool) -> str:

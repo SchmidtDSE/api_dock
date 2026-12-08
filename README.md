@@ -110,7 +110,7 @@ file.
 | shared tables, schemas, slugs, shared routes | [Shared Database Config](https://github.com/SchmidtDSE/api_dock/wiki/Shared-Database-Config) |
 | unions across schemas (`[[*.table]]`, schema groups) | [Cross-Schema Queries](https://github.com/SchmidtDSE/api_dock/wiki/Cross-Schema-Queries) |
 | PostgreSQL connections, engines, safety | [PostgreSQL](https://github.com/SchmidtDSE/api_dock/wiki/PostgreSQL) |
-| databases, versions and values generated from a query, refreshed on a schedule | [Lookups](https://github.com/SchmidtDSE/api_dock/wiki/Lookups) |
+| databases, versions and values generated from a query, refreshed on a schedule; keyed lookups (one file per request) | [Lookups](https://github.com/SchmidtDSE/api_dock/wiki/Lookups) |
 | `/databases`, `/remotes`, `/sources` listings | [Catalog Endpoints](https://github.com/SchmidtDSE/api_dock/wiki/Catalog-Endpoints) |
 | `RouteMapper` in your own app, production deployment | [Python API and Deployment](https://github.com/SchmidtDSE/api_dock/wiki/Python-API-and-Deployment) |
 
@@ -159,7 +159,8 @@ settings:
 ```
 
 Lookups can read PostgreSQL tables, Parquet/CSV files or an HTTP API, and can also
-generate remote versions or fill single values. See [Lookups](https://github.com/SchmidtDSE/api_dock/wiki/Lookups).
+generate remote versions, fill single values, or pick the file each request reads
+(keyed lookups). See [Lookups](https://github.com/SchmidtDSE/api_dock/wiki/Lookups).
 
 ---
 

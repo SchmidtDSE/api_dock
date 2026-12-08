@@ -65,6 +65,9 @@ SHARED_SCHEMA_KEY: str = "schema"
 SHARED_CONNECTIONS_KEY: str = "connections"
 TABLE_CONNECTION_KEY: str = "connection"
 POSTGRES_TABLE_KEY: str = "table"
+# A table mapping with this key is a keyed table: each request reads the file
+# in the ``uri`` column of the keyed lookup's row for the request.
+TABLE_LOOKUP_KEY: str = "lookup"
 
 # Keys of the shared ``database`` mapping that are not global tables.
 SHARED_RESERVED_KEYS: frozenset = frozenset({
@@ -1514,11 +1517,14 @@ def _table_entry(
 
     A string or a dict with ``uri``/``path`` is a file table; a dict with
     ``table`` is a PostgreSQL table, whose connection comes from the table or,
-    failing that, from ``meta``. File tables never get a connection.
+    failing that, from ``meta``. File tables never get a connection. A dict
+    with ``lookup`` is a keyed table: it has no URI until a request fills it,
+    and ``lookup`` stays in its metadata.
 
     Args:
-        table_def: A URI string, a dict with ``uri``/``path`` plus metadata, or a
-            dict with ``table`` (and ``connection``) for a PostgreSQL table.
+        table_def: A URI string, a dict with ``uri``/``path`` plus metadata, a
+            dict with ``table`` (and ``connection``) for a PostgreSQL table, or
+            a dict with ``lookup`` for a keyed table.
         defaults: Shared ``meta`` defaults; the table's own keys override them.
 
     Returns:
@@ -1535,6 +1541,8 @@ def _table_entry(
         connection = metadata.pop(TABLE_CONNECTION_KEY, None)
         table = metadata.pop(POSTGRES_TABLE_KEY)
         return (str(table), metadata, None if connection is None else str(connection))
+    if TABLE_LOOKUP_KEY in table_def:
+        return ("", {**file_defaults, **table_def}, None)
     uri = table_def.get("uri") or table_def.get("path")
     if not uri:
         return None

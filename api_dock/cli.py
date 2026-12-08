@@ -534,7 +534,8 @@ def _describe_database(name: str, version: Optional[str], mapper: RouteMapper,
     context = SqlContext(name=name, version=version,
                          schema_groups=shared_file.get(SCHEMA_GROUPS_KEY) or {},
                          schema_sources=get_schema_sources(mapper.database_names,
-                                                           mapper.config_dir))
+                                                           mapper.config_dir),
+                         lookup_specs=mapper.lookups.specs, keyed_placeholders=True)
     routes = [r for r in db_config.get('routes') or [] if isinstance(r, dict)]
     if routes:
         click.echo("    Routes:")

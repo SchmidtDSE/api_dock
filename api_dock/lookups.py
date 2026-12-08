@@ -6,7 +6,11 @@ A lookup is a named query that api_dock runs itself (at startup, then every
 ``refresh`` interval or on demand) and whose rows fill in config: a ``from:``
 entry in ``slugs`` or ``versions`` becomes one entry per row, with
 ``{{row.<column>}}`` filled in, and ``{{lookup.<name>.<column>}}`` reads a
-one-row lookup anywhere in a config. Lookups are defined under ``lookups:`` in
+one-row lookup anywhere in a config. A lookup with a ``key:`` is a keyed
+lookup: each time its rows are fetched, they are checked and their ``uri``
+values are indexed by their key values. A keyed lookup is used only by a keyed
+table (``{lookup: <name>}``), which reads the ``uri`` of the row that matches
+each request's key values. Lookups are defined under ``lookups:`` in
 ``databases/config.yaml`` and ``remotes/config.yaml``:
 
     lookups:
@@ -44,7 +48,7 @@ import re
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, Iterator, List, Optional, Set, Tuple
+from typing import Any, Callable, Collection, Dict, Iterator, List, Optional, Set, Tuple
 from urllib.parse import unquote
 
 
@@ -71,8 +75,19 @@ ROWS_KEY: str = "rows"
 VERSION_KEY: str = "version"
 TIMEOUT_KEY: str = "timeout"
 DESCRIPTION_KEY: str = "description"
+KEY_LIST_KEY: str = "key"
 HTTP_KEYS: frozenset = frozenset({PATH_KEY, PARAMS_KEY, HEADERS_KEY, ROWS_KEY, TIMEOUT_KEY})
-COMMON_KEYS: frozenset = frozenset({REFRESH_KEY, REQUIRED_KEY, ALLOW_KEY, DESCRIPTION_KEY})
+COMMON_KEYS: frozenset = frozenset({
+    REFRESH_KEY, REQUIRED_KEY, ALLOW_KEY, DESCRIPTION_KEY, KEY_LIST_KEY,
+})
+
+# The two keys of each item of a lookup's ``key:`` list.
+KEY_COLUMN: str = "column"
+KEY_PARAM: str = "param"
+# Key params that come from the database/version, not from the request: the
+# route SQL variables {{self.schema}}, {{self.name}} and {{self.version}}. One
+# lookup can then serve every database/version, each with its own rows.
+KEY_DATABASE_PARAMS: frozenset = frozenset({"self.schema", "self.name", "self.version"})
 
 # Seconds an HTTP lookup waits by default.
 DEFAULT_HTTP_TIMEOUT: float = 30.0
@@ -91,6 +106,9 @@ FORBIDDEN_KEYS: frozenset = frozenset({
 
 # Keys whose values are URIs/URLs: lookup values in them must match ``allow``.
 URI_KEYS: frozenset = frozenset({"uri", "url"})
+
+# The column of a keyed lookup's rows that holds the file a keyed table reads.
+KEYED_URI_COLUMN: str = "uri"
 
 # Lookup names; generated database names/versions and schema names.
 LOOKUP_NAME_PATTERN: re.Pattern = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -159,6 +177,7 @@ class LookupSpec:
         refresh: Seconds between refreshes, or None (startup and manual only).
         required: Whether a failure at startup stops startup.
         allow: Prefixes a URI/URL filled from this lookup must start with.
+        key: (column, param) pairs of a keyed lookup; empty if it has no key.
     """
 
     name: str
@@ -175,6 +194,7 @@ class LookupSpec:
     refresh: Optional[float] = None
     required: bool = False
     allow: List[str] = field(default_factory=list)
+    key: List[Tuple[str, str]] = field(default_factory=list)
 
     @property
     def kind(self) -> str:
@@ -191,12 +211,15 @@ class LookupResult:
         fetched_at: Epoch seconds of the last successful run, or None.
         attempted_at: Epoch seconds of the last attempt, or None.
         error: Message from the last failed attempt (cleared on success).
+        index: For a keyed lookup, each row's ``uri`` by its key values (in
+            ``key:`` order); None for a lookup with no key or no rows yet.
     """
 
     rows: Optional[List[Dict[str, Any]]] = None
     fetched_at: Optional[float] = None
     attempted_at: Optional[float] = None
     error: Optional[str] = None
+    index: Optional[Dict[Tuple[str, ...], str]] = None
 
 
 @dataclass
@@ -284,10 +307,13 @@ class LookupStore:
             rows: The rows.
 
         Raises:
-            ValueError: If the lookup isn't defined.
+            ValueError: If the lookup isn't defined, or is a keyed lookup.
         """
         if name not in self.specs:
             raise ValueError(f"Unknown lookup: {name}")
+        if self.specs[name].key:
+            # Rows of a keyed lookup must pass the key and uri checks of a run.
+            raise ValueError(f"set_rows can't set the rows of keyed lookup '{name}'")
         now = time.time()
         with self._lock:
             self.results[name] = LookupResult(rows=list(rows), fetched_at=now, attempted_at=now)
@@ -329,11 +355,12 @@ class LookupStore:
             validate: Optional[Callable[[], None]] = None) -> Dict[str, Any]:
         """Run lookups and keep their rows if the resulting config is valid.
 
-        Each lookup runs on its own; one that fails keeps its previous rows.
-        The new rows of every lookup that ran are then checked together:
-        ``validate`` runs with a trial store holding them (other requests keep
-        seeing the current rows). If it raises, all of them keep their previous
-        rows. Only one run happens at a time; a run started meanwhile does nothing.
+        Each lookup runs on its own; one that fails keeps its previous rows. A
+        keyed lookup whose rows fail a key or uri check counts as failed. The
+        new rows of every lookup that ran are then checked together: ``validate``
+        runs with a trial store holding them (other requests keep seeing the
+        current rows). If it raises, all of them keep their previous rows. Only
+        one run happens at a time; a run started meanwhile does nothing.
 
         Args:
             names: Lookups to run (default: all).
@@ -359,11 +386,11 @@ class LookupStore:
                 return report
             self._refreshing = True
         try:
-            candidates: Dict[str, List[Dict[str, Any]]] = {}
+            candidates: Dict[str, LookupResult] = {}
             now = time.time()
             for name in targets:
                 try:
-                    candidates[name] = run_lookup(self.specs[name], self.context)
+                    candidates[name] = _fetch(self.specs[name], self.context, now)
                 except Exception as error:
                     message = _error_message(error)
                     report["failed"][name] = message
@@ -377,24 +404,13 @@ class LookupStore:
             if not candidates:
                 return report
 
-            trial = self._trial(candidates, now)
+            trial = self._trial(candidates)
             if validate is not None:
-                token = _ACTIVE_STORE.set(trial)
                 try:
-                    validate()
+                    _validate_with(trial, validate)
                 except Exception as error:
-                    message = _error_message(error)
-                    report["rejected"] = message
-                    with self._lock:
-                        for name in candidates:
-                            self.results[name].error = f"new rows rejected: {message}"
-                    logger.warning(
-                        "Lookup rows for %s rejected (kept the previous rows): %s",
-                        ", ".join(candidates), message
-                    )
+                    self._reject(candidates, _error_message(error), report)
                     return report
-                finally:
-                    _ACTIVE_STORE.reset(token)
 
             with self._lock:
                 self.results = trial.results
@@ -410,12 +426,13 @@ class LookupStore:
 
         Returns:
             One dict per lookup: name, kind, source, rows, fetched_at,
-            attempted_at, next_refresh (epoch seconds or None) and error.
+            attempted_at, next_refresh (epoch seconds or None) and error. A
+            keyed lookup also has key (its key columns).
         """
         report = []
         for name, spec in self.specs.items():
             result = self.results.get(name, LookupResult())
-            report.append({
+            entry = {
                 "name": name,
                 "kind": spec.kind,
                 "source": spec.source,
@@ -426,7 +443,10 @@ class LookupStore:
                     self._next_run(name, spec) if spec.refresh is not None else None
                 ),
                 "error": result.error,
-            })
+            }
+            if spec.key:
+                entry["key"] = [column for column, _ in spec.key]
+            report.append(entry)
         return report
 
     def _next_run(self, name: str, spec: LookupSpec) -> float:
@@ -436,16 +456,39 @@ class LookupStore:
             return (result.attempted_at or 0.0) + (spec.refresh or 0.0)
         return result.fetched_at + (spec.refresh or 0.0)
 
-    def _trial(self, candidates: Dict[str, List[Dict[str, Any]]], now: float) -> "LookupStore":
+    def _trial(self, candidates: Dict[str, LookupResult]) -> "LookupStore":
+        """Make a store with the new rows; the current store does not change.
+
+        Args:
+            candidates: Lookup name -> its new result.
+
+        Returns:
+            The trial store.
+        """
         trial = LookupStore(self.config_dir)
         trial.specs = self.specs
         trial.context = self.context
         with self._lock:
             trial.results = {name: copy.copy(result) for name, result in self.results.items()}
-        for name, rows in candidates.items():
-            trial.results[name] = LookupResult(rows=rows, fetched_at=now, attempted_at=now)
+        trial.results.update(candidates)
         trial.generation = next(_GENERATIONS)
         return trial
+
+    def _reject(self, names: Collection[str], message: str, report: Dict[str, Any]) -> None:
+        """Record that the new rows of a run were rejected (the previous rows stay).
+
+        Args:
+            names: Lookups whose new rows were rejected.
+            message: Why they were rejected.
+            report: The run report (``rejected`` is set).
+        """
+        report["rejected"] = message
+        with self._lock:
+            for name in names:
+                self.results[name].error = f"new rows rejected: {message}"
+        logger.warning(
+            "Lookup rows for %s rejected (kept the previous rows): %s", ", ".join(names), message
+        )
 
 
 def get_store(config_dir: Optional[str] = None) -> LookupStore:
@@ -695,7 +738,7 @@ def fill_templates(value: Any, row: Optional[Dict[str, Any]], store: LookupStore
     Raises:
         RowTemplateError: If the row lacks a column or a value is refused.
         ValueError: If a ``{{lookup.*}}`` lookup isn't defined, has no rows yet
-            or doesn't have exactly one row.
+            or doesn't have exactly one row, or is a keyed lookup.
     """
     if isinstance(value, dict):
         filled_dict = {}
@@ -769,6 +812,8 @@ def expand_entries(entries: List[Any], store: LookupStore, label: str,
         name = entry[FROM_KEY]
         if name not in store.specs:
             raise ValueError(f"{label}: 'from: {name}' is not a defined lookup")
+        if store.specs[name].key:
+            raise ValueError(f"{label}: 'from: {name}' can't use a keyed lookup")
         template = {k: v for k, v in entry.items() if k != FROM_KEY}
         check_template_positions(template, label, allow_row=True)
         for index, row in enumerate(store.rows(name) or []):
@@ -953,7 +998,228 @@ def _parse_lookup(name: str, entry: Dict[str, Any], source: str, label: str) -> 
     if not isinstance(allow, list) or not all(isinstance(p, str) and p.strip() for p in allow):
         raise ValueError(f"{label}: '{ALLOW_KEY}' must be a list of URI/URL prefixes")
     spec.allow = [prefix.strip() for prefix in allow]
+    if KEY_LIST_KEY in entry:
+        spec.key = _parse_key(entry[KEY_LIST_KEY], label)
+        if not spec.allow:
+            raise ValueError(f"{label}: a keyed lookup needs an '{ALLOW_KEY}' list of URI "
+                             "prefixes (its rows' uri values must start with one)")
     return spec
+
+
+def _parse_key(raw: Any, label: str) -> List[Tuple[str, str]]:
+    """Parse and check a lookup's ``key:`` list.
+
+    Args:
+        raw: The ``key`` value.
+        label: The lookup (for messages).
+
+    Returns:
+        (column, param) pairs, in ``key:`` order.
+
+    Raises:
+        ValueError: If the list is empty or not a list, an item is invalid, or
+            two items have the same column or the same param.
+    """
+    if not isinstance(raw, list) or not raw:
+        raise ValueError(f"{label}: '{KEY_LIST_KEY}' must be a non-empty list of "
+                         f"{{{KEY_COLUMN}: ..., {KEY_PARAM}: ...}} items")
+    pairs: List[Tuple[str, str]] = []
+    seen_columns: Set[str] = set()
+    seen_params: Set[str] = set()
+    for item in raw:
+        column, param = _parse_key_item(item, label)
+        if column in seen_columns:
+            raise ValueError(f"{label}: key item {item!r} repeats {KEY_COLUMN} '{column}'")
+        if param in seen_params:
+            raise ValueError(f"{label}: key item {item!r} repeats {KEY_PARAM} '{param}'")
+        seen_columns.add(column)
+        seen_params.add(param)
+        pairs.append((column, param))
+    return pairs
+
+
+def _parse_key_item(item: Any, label: str) -> Tuple[str, str]:
+    """Check one item of a ``key:`` list.
+
+    Args:
+        item: The item.
+        label: The lookup (for messages).
+
+    Returns:
+        (column, param).
+
+    Raises:
+        ValueError: If the item is not a mapping with exactly ``column`` and
+            ``param``, or a value is not a plain name (a ``param`` can also be
+            one of KEY_DATABASE_PARAMS).
+    """
+    if not isinstance(item, dict) or set(item) != {KEY_COLUMN, KEY_PARAM}:
+        raise ValueError(f"{label}: key item {item!r} must be a mapping with exactly "
+                         f"'{KEY_COLUMN}' and '{KEY_PARAM}'")
+    column, param = item[KEY_COLUMN], item[KEY_PARAM]
+    if not _is_plain_name(column):
+        raise ValueError(
+            f"{label}: key item {item!r}: '{KEY_COLUMN}' must be letters, digits and underscores"
+        )
+    if not _is_plain_name(param) and param not in KEY_DATABASE_PARAMS:
+        raise ValueError(
+            f"{label}: key item {item!r}: '{KEY_PARAM}' must be letters, digits and "
+            f"underscores, or one of {', '.join(sorted(KEY_DATABASE_PARAMS))}"
+        )
+    return column, param
+
+
+def _is_plain_name(value: Any) -> bool:
+    """Check that a value is text made of letters, digits and underscores.
+
+    Args:
+        value: The value.
+
+    Returns:
+        True if it is a plain name.
+    """
+    return isinstance(value, str) and LOOKUP_NAME_PATTERN.fullmatch(value) is not None
+
+
+def _index_rows(spec: LookupSpec, rows: List[Dict[str, Any]]) -> Dict[Tuple[str, ...], str]:
+    """Check a keyed lookup's rows, and index their ``uri`` values by their key values.
+
+    Args:
+        spec: The keyed lookup.
+        rows: Its new rows.
+
+    Returns:
+        Key values (in ``key:`` order) -> uri.
+
+    Raises:
+        LookupFailure: If a key value or a uri is refused, or two rows have the
+            same key.
+    """
+    index: Dict[Tuple[str, ...], str] = {}
+    first_row: Dict[Tuple[str, ...], int] = {}
+    for number, row in enumerate(rows):
+        values = tuple(_key_value(spec, row, number, column) for column, _ in spec.key)
+        if values in index:
+            raise LookupFailure(f"lookup '{spec.name}': rows {first_row[values]} and {number} "
+                                f"have the same key ({_key_text(spec, values)})")
+        index[values] = _row_uri(spec, row, number, values)
+        first_row[values] = number
+    return index
+
+
+def _row_uri(spec: LookupSpec, row: Dict[str, Any], number: int,
+             values: Tuple[str, ...]) -> str:
+    """Read and check the ``uri`` of a keyed lookup's row.
+
+    Args:
+        spec: The keyed lookup.
+        row: The row.
+        number: The row's position (for messages).
+        values: The row's key values (for messages).
+
+    Returns:
+        The uri.
+
+    Raises:
+        LookupFailure: If the row has no ``uri``, or it is not text, has ``{``
+            or ``}``, or fails the URI checks.
+    """
+    label = f"lookup '{spec.name}', row {number} ({_key_text(spec, values)})"
+    if KEYED_URI_COLUMN not in row:
+        raise LookupFailure(f"{label} has no column '{KEYED_URI_COLUMN}'")
+    uri = row[KEYED_URI_COLUMN]
+    if not isinstance(uri, str):
+        raise LookupFailure(f"{label}: {KEYED_URI_COLUMN} must be text, got {uri!r}")
+    # The uri is written into the SQL before ``{{variables}}`` are bound, so
+    # ``{{x}}`` in it would become a bound marker.
+    if "{" in uri or "}" in uri:
+        raise LookupFailure(f"{label}: {KEYED_URI_COLUMN} {uri!r} has '{{' or '}}'")
+    try:
+        _check_uri_value(uri, spec.allow, spec.name, KEYED_URI_COLUMN)
+    except RowTemplateError as error:
+        raise LookupFailure(f"{label}: {error}") from error
+    return uri
+
+
+def _key_text(spec: LookupSpec, values: Tuple[str, ...]) -> str:
+    """Write a row's key values for a message, e.g. ``site_id='a17'``.
+
+    Args:
+        spec: The keyed lookup.
+        values: The row's key values, in ``key:`` order.
+
+    Returns:
+        ``column=value`` pairs, separated by commas.
+    """
+    return ", ".join(f"{column}={value!r}" for (column, _), value in zip(spec.key, values))
+
+
+def _key_value(spec: LookupSpec, row: Dict[str, Any], number: int, column: str) -> str:
+    """Read and check one key value of a row.
+
+    The whole value must match the plain-value pattern, with no trimming, so a
+    value with spaces or a newline at either end is refused.
+
+    Args:
+        spec: The keyed lookup.
+        row: The row.
+        number: The row's position (for messages).
+        column: The key column.
+
+    Returns:
+        The value.
+
+    Raises:
+        LookupFailure: If the column is missing, the value is not text, or it
+            has characters other than letters, digits, ``.``, ``_`` and ``-``.
+    """
+    label = f"lookup '{spec.name}'"
+    if column not in row:
+        raise LookupFailure(f"{label}: row {number} has no key column '{column}'")
+    value = row[column]
+    if not isinstance(value, str):
+        hint = f" (CAST {column} to text in the lookup's SQL)" if spec.kind == SQL_KEY else ""
+        raise LookupFailure(
+            f"{label}: key column '{column}' in row {number} must be text, got {value!r}{hint}"
+        )
+    if not PLAIN_VALUE_PATTERN.fullmatch(value):
+        raise LookupFailure(f"{label}: key column '{column}' in row {number}: {value!r} "
+                            "must be letters, digits, '.', '_' or '-'")
+    return value
+
+
+def _fetch(spec: LookupSpec, context: LookupContext, now: float) -> LookupResult:
+    """Run a lookup and, for a keyed lookup, check and index its rows.
+
+    Args:
+        spec: The lookup.
+        context: What a lookup needs to run.
+        now: Epoch seconds of the run.
+
+    Returns:
+        The new result.
+
+    Raises:
+        Exception: Whatever running the lookup raises, or LookupFailure if the
+            rows of a keyed lookup fail a key or uri check.
+    """
+    rows = run_lookup(spec, context)
+    index = _index_rows(spec, rows) if spec.key else None
+    return LookupResult(rows=rows, fetched_at=now, attempted_at=now, index=index)
+
+
+def _validate_with(trial: LookupStore, validate: Callable[[], None]) -> None:
+    """Run a config check while the trial store is the active store.
+
+    Args:
+        trial: The store with the new rows.
+        validate: The check; raises if the new rows make the config invalid.
+    """
+    token = _ACTIVE_STORE.set(trial)
+    try:
+        validate()
+    finally:
+        _ACTIVE_STORE.reset(token)
 
 
 def _run_sql(spec: LookupSpec, context: LookupContext) -> List[Dict[str, Any]]:
@@ -1060,6 +1326,9 @@ def _read_path(data: Dict[str, Any], path: str, label: str) -> Any:
 def _single_row(name: str, store: LookupStore) -> Dict[str, Any]:
     if name not in store.specs:
         raise ValueError(f"{{{{lookup.{name}.*}}}}: '{name}' is not a defined lookup")
+    if store.specs[name].key:
+        raise ValueError(f"keyed lookup '{name}' can only be used as a table: "
+                         f"{{lookup: {name}}}")
     rows = store.rows(name)
     if rows is None:
         error = (store.results.get(name) or LookupResult()).error

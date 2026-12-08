@@ -12,7 +12,11 @@ License: BSD 3-Clause
 # IMPORTS
 #
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Tuple, TYPE_CHECKING, Union
+
+if TYPE_CHECKING:
+    # Only for annotations: the other modules import this one, so it imports none of them.
+    from api_dock.lookups import LookupResult, LookupSpec
 
 
 #
@@ -128,7 +132,8 @@ class TableReference:
     Attributes:
         name: Table name (e.g. "detections").
         uri: For a file table, the file path/URI it reads from; for a
-            PostgreSQL table, its name in PostgreSQL (``schema.table``).
+            PostgreSQL table, its name in PostgreSQL (``schema.table``); for a
+            keyed table, the URI of the request's row ("" outside a request).
         metadata: Effective storage metadata (region, public, ...) with the
             shared ``meta`` defaults applied and the table's own keys winning.
         schema: Shared-config schema the table belongs to, if any.
@@ -150,6 +155,16 @@ class TableReference:
     def is_postgres(self) -> bool:
         """True for a table on a PostgreSQL connection."""
         return self.connection is not None
+
+    @property
+    def is_keyed(self) -> bool:
+        """True for a keyed table (``{lookup: <name>}``)."""
+        return "lookup" in self.metadata
+
+    @property
+    def lookup(self) -> Optional[str]:
+        """The lookup that a keyed table names, or None."""
+        return self.metadata.get("lookup")
 
     @property
     def sql_name(self) -> str:
@@ -178,6 +193,13 @@ class SqlContext:
             None when it runs on DuckDB. Decides how ``[[table]]`` is written.
         columns: For native PostgreSQL queries: PostgreSQL table name ->
             ``(column, type)`` pairs, used to line up union members.
+        lookup_specs: The defined lookups, for keyed tables.
+        lookup_results: The lookup rows a request reads keyed tables from,
+            taken once per request. None outside a request: keyed tables then
+            have no URI, and SQL that reads one can't be built.
+        keyed_placeholders: For ``api-dock describe``: outside a request, write
+            a keyed table as a placeholder for its lookup row instead of
+            refusing the SQL.
     """
 
     name: Optional[str] = None
@@ -186,3 +208,6 @@ class SqlContext:
     schema_sources: Dict[str, Tuple[str, Optional[str]]] = field(default_factory=dict)
     connection: Optional[str] = None
     columns: Dict[str, List[Tuple[str, str]]] = field(default_factory=dict)
+    lookup_specs: Dict[str, "LookupSpec"] = field(default_factory=dict)
+    lookup_results: Optional[Dict[str, "LookupResult"]] = None
+    keyed_placeholders: bool = False

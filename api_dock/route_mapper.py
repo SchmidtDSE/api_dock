@@ -84,8 +84,10 @@ from api_dock.lookups import (
 )
 from api_dock.sql_builder import (
     build_sql_query_with_tables,
+    check_keyed_route,
     check_table_references,
     extract_path_parameters,
+    KeyedTableError,
     process_query_parameters,
     route_engine,
     route_tables,
@@ -889,6 +891,7 @@ class RouteMapper:
             ``(backend, sql, values, table references)``, or an error ProxyResponse.
         """
         shared_config = shared_file.get(SHARED_CONFIG_KEY, {})
+        lookups = get_store(self.config_dir)
         try:
             # Schema -> name/version lookups load every database config, so only
             # do them when the route asks for source columns.
@@ -900,6 +903,9 @@ class RouteMapper:
                     get_schema_sources(self.database_names, self.config_dir)
                     if route_config.get(SOURCE_COLUMNS_KEY) else {}
                 ),
+                # A copy, so every keyed table of the request reads the same rows.
+                lookup_specs=lookups.specs,
+                lookup_results=dict(lookups.results),
             )
             context.connection = route_engine(
                 route_config, database_config, shared_config, context.schema_groups
@@ -918,6 +924,8 @@ class RouteMapper:
                 route_config, database_config, path_params, query_params,
                 cookies, multi_query_params, shared_config, context, backend.marker
             )
+        except KeyedTableError as error:
+            return _error_response(error.status_code, error.message)
         except SqlSelectionError as e:
             return ProxyResponse(
                 status_code=e.status_code,
@@ -1401,6 +1409,7 @@ def _check_database(
 
     shared_database = shared_file.get(SHARED_CONFIG_KEY, {})
     schema_groups = shared_file.get(SCHEMA_GROUPS_KEY, {})
+    lookup_specs = get_store(config_dir).specs
 
     for version in versions:
         label = f"Database '{database_name}'"
@@ -1437,6 +1446,8 @@ def _check_database(
                 merged = merge_query_params(route_config, database_config)
                 try:
                     route_engine(merged, database_config, shared_database, schema_groups)
+                    check_keyed_route(merged, database_config, shared_database, schema_groups,
+                                      lookup_specs, versioned=version is not None)
                 except ValueError as error:
                     route_name = route_config.get("route", f"routes[{index}]")
                     raise ValueError(f"route '{route_name}': {error}") from error

@@ -25,6 +25,11 @@
 #     uri: s3://your-private-bucket/audit.parquet
 #     region: us-east-1
 #     public: false
+#   # a keyed table: each request reads the file in the `uri` of the
+#   # `item_files` row whose key matches the request (see the `item_files`
+#   # lookup below)
+#   item_detail:
+#     lookup: item_files
 #
 #   # named PostgreSQL connections (pip install 'api_dock[postgres]'); a table
 #   # with `table:` instead of `uri:` is a PostgreSQL table on a connection
@@ -83,6 +88,18 @@
 #       FROM [[runs_catalog]] WHERE published
 #     refresh: 7d                   # omit (or false) to run only at startup
 #     allow: ["s3://your-bucket/runs/"]   # URIs filled from rows must start with one of these
+#   # a keyed lookup: its rows stay in memory, and each request uses the row
+#   # whose key columns equal the request's values (404 if there is none).
+#   # A route that reads [[item_detail]] needs `item_id` as a path variable
+#   # (items/{{item_id}}/detail) or a query param.
+#   item_files:
+#     sql: SELECT CAST(item AS VARCHAR) AS item_id, uri FROM [[file_index]]
+#     key:
+#       - {column: item_id, param: item_id}   # key values must be text
+#     # a param can also be self.schema, self.name or self.version (the values
+#     # of the database/version), so one lookup can serve several of them
+#     refresh: 1d
+#     allow: ["s3://your-bucket/files/"]
 #   # an HTTP lookup: JSON from a remote (its url and cookies) or a url
 #   # deployments:
 #   #   remote: example_remote
