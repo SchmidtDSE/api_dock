@@ -168,7 +168,7 @@ def _add_lookup_routes(app: FastAPI, route_mapper: RouteMapper) -> None:
 
     @app.api_route(f"/{endpoint.route}", methods=["GET", "POST"])
     async def lookups(request: Request) -> Response:
-        """GET: lookup status. POST: refresh lookups (all, or ?name=...)."""
+        """GET: lookup and catalog status. POST: refresh lookups (all), or ?name=... ones."""
         result = await asyncio.to_thread(
             route_mapper.lookup_endpoint_response,
             request.method,

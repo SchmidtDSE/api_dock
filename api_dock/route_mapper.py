@@ -21,7 +21,7 @@ import re
 import threading
 from datetime import date, datetime, timedelta
 from decimal import Decimal
-from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple, Union
 from urllib.parse import parse_qsl
 from uuid import UUID
 
@@ -29,6 +29,16 @@ import httpx
 import yaml
 
 from api_dock.auth import validate_authentication
+from api_dock.catalogs import (
+    CATALOGS_KEY,
+    CatalogSpec,
+    CatalogStore,
+    check_file_from_route,
+    check_unique_names,
+    FileFromError,
+    load_catalog_specs,
+    parse_catalog_settings,
+)
 from api_dock.config import (
     DEFAULT_CONFIG_DIR,
     EXCLUDED_DATABASES_KEY,
@@ -92,7 +102,7 @@ from api_dock.sql_builder import (
     SOURCE_COLUMNS_KEY,
     SqlSelectionError,
 )
-from api_dock.types import PreparedRequest, ProxyResponse, SqlContext
+from api_dock.types import PreparedRequest, ProxyResponse, SqlContext, TableReference
 
 
 #
@@ -243,27 +253,36 @@ class RouteMapper:
     based on configuration files. It can be integrated into any web framework.
     """
 
-    def __init__(self, config_path: Optional[str] = None) -> None:
+    def __init__(self, config_path: Optional[str] = None, open_catalogs: bool = True) -> None:
         """Initialize RouteMapper with configuration.
 
         Remote and database config files are read from the directory holding
         the main config file. Every listed database config is checked here, so
         a bad config stops startup instead of failing on a live request.
+        Catalogs come last, so a config error shows before a long catalog load:
+        the catalog files open, then the ``required`` catalogs load. Other
+        catalogs load in the background after startup.
 
         Args:
             config_path: Path to main config file. If None, uses default.
+            open_catalogs: Whether to open the catalog files and load the
+                required catalogs (``describe`` does not).
 
         Raises:
             ValueError: If the main config can't be read (a missing file passed
-                explicitly, invalid YAML, not a mapping), or a listed database
-                config is missing or fails a check.
+                explicitly, invalid YAML, not a mapping), a listed database
+                config is missing or fails a check, the catalog files can't
+                be opened, or a required lookup or catalog fails.
         """
         self.config = _load_main_config_or_raise(config_path)
 
         self.config_dir = os.path.dirname(config_path) if config_path else DEFAULT_CONFIG_DIR
         self.settings = get_settings(self.config)
         self.lookup_endpoint = parse_lookup_settings(self.settings.get(LOOKUP_SETTINGS_KEY))
-        self._start_lookups()
+        lookup_specs = load_lookup_specs(self.config_dir)
+        self.catalog_specs = load_catalog_specs(self.config_dir)
+        check_unique_names(lookup_specs, self.catalog_specs)
+        self._start_lookups(lookup_specs)
         self.remote_names, self.database_names = self._check_configs()
         _warn_ignored_remote_authentication(self.remote_names, self.config, self.config_dir)
         self.listing_specs, self.listing_warnings = resolve_listing_specs(
@@ -279,15 +298,30 @@ class RouteMapper:
         self._postgres: Any = None
         self._refresh_task: Optional[asyncio.Task] = None
         self._refresh_thread: Optional[threading.Thread] = None
+        # Catalogs refresh on their own timer and thread, so a slow catalog
+        # never delays a lookup that comes due.
+        self._catalog_refresh_task: Optional[asyncio.Task] = None
+        self._catalog_refresh_thread: Optional[threading.Thread] = None
         self.duckdb_backend = DuckDBBackend(
             self.settings.get(DUCKDB_SETTINGS_KEY), self.connections
         )
+        self.catalogs = CatalogStore(
+            self.catalog_specs,
+            LookupContext(self.config_dir, self.config, self.settings.get(DUCKDB_SETTINGS_KEY),
+                          backend=self.duckdb_backend),
+            parse_catalog_settings(self.settings.get(CATALOGS_KEY)),
+            open_files=open_catalogs,
+        )
+        if open_catalogs:
+            self._start_catalogs()
 
     async def start(self) -> None:
-        """Open PostgreSQL connection pools and start refreshing lookups.
+        """Open PostgreSQL connection pools and start refreshing lookups and catalogs.
 
         Pools are opened for each ``database.connections`` entry; lookups with a
-        ``refresh`` interval are re-run in the background. The FastAPI app calls
+        ``refresh`` interval are re-run in the background. Catalogs refresh on
+        their own timer: one never loaded is due at once, so the catalogs that
+        are not ``required`` load right after startup. The FastAPI app calls
         this (and aclose) in its lifespan. Use the mapper on the event loop that
         started it.
 
@@ -298,6 +332,9 @@ class RouteMapper:
         """
         if self._refresh_task is None and self.lookups.seconds_until_due() is not None:
             self._refresh_task = asyncio.create_task(self._refresh_lookups_forever())
+        catalogs_due = self.catalogs.seconds_until_due() is not None
+        if getattr(self, "_catalog_refresh_task", None) is None and catalogs_due:
+            self._catalog_refresh_task = asyncio.create_task(self._refresh_catalogs_forever())
         if not self.connections or self._postgres is not None:
             return
         try:
@@ -312,15 +349,18 @@ class RouteMapper:
         self._postgres = pools
 
     async def aclose(self) -> None:
-        """Stop refreshing lookups and close the PostgreSQL pools. Safe to call more than once."""
-        task = getattr(self, "_refresh_task", None)
-        if task is not None:
-            task.cancel()
-            try:
-                await task
-            except (asyncio.CancelledError, Exception):
-                pass
-            self._refresh_task = None
+        """Stop the refresh timers; close the catalog files and the PostgreSQL pools.
+
+        Cancelling a timer doesn't stop a refresh already running in a thread,
+        so the catalog files close only after that refresh ends. Safe to
+        call more than once.
+        """
+        for attribute in ("_refresh_task", "_catalog_refresh_task"):
+            await _cancel(getattr(self, attribute, None))
+            setattr(self, attribute, None)
+        catalogs = getattr(self, "catalogs", None)
+        if catalogs is not None:
+            await asyncio.to_thread(catalogs.close)
         if self._postgres is not None:
             await self._postgres.aclose()
 
@@ -340,7 +380,11 @@ class RouteMapper:
         Raises:
             ValueError: If a name isn't a defined lookup.
         """
-        report = self.lookups.run(names, validate=self._check_configs)
+        # Startup lookups ran on a local backend built from the static
+        # connections. Later refreshes use this mapper's backend (filled
+        # connections, query slots).
+        report = self.lookups.run(names, validate=self._check_configs,
+                                  backend=self.duckdb_backend)
         if report["refreshed"]:
             self.remote_names = get_remote_names(self.config, self.config_dir)
             self.database_names = get_database_names(self.config, self.config_dir)
@@ -369,6 +413,45 @@ class RouteMapper:
         )
         self._refresh_thread.start()
 
+    def refresh_catalogs(self, names: Optional[List[str]] = None) -> Dict[str, Any]:
+        """Refresh catalogs now. Each one that fails keeps its current file.
+
+        Blocks while catalogs refresh, so call it from a worker thread in async code.
+
+        Args:
+            names: Catalogs to refresh (default: all).
+
+        Returns:
+            The run report: refreshed, failed and skipped.
+
+        Raises:
+            ValueError: If a name isn't a defined catalog.
+        """
+        return self.catalogs.run(names)
+
+    def refresh_due_catalogs(self) -> Optional[Dict[str, Any]]:
+        """Refresh the catalogs that are due (never loaded, or past their ``refresh``).
+
+        Returns:
+            The run report, or None if none was due.
+        """
+        due = self.catalogs.due()
+        return self.refresh_catalogs(due) if due else None
+
+    def refresh_due_catalogs_in_background(self) -> None:
+        """Start refreshing due catalogs in a thread (for servers without a lifespan, e.g. Flask).
+
+        Does nothing if none is due or a catalog refresh thread is already running.
+        """
+        thread = getattr(self, "_catalog_refresh_thread", None)
+        catalogs = getattr(self, "catalogs", None)
+        if catalogs is None or (thread is not None and thread.is_alive()) or not catalogs.due():
+            return
+        self._catalog_refresh_thread = threading.Thread(
+            target=self._refresh_catalogs_quietly, name="api-dock-catalogs", daemon=True
+        )
+        self._catalog_refresh_thread.start()
+
     def lookup_endpoint_response(
             self,
             method: str,
@@ -376,42 +459,79 @@ class RouteMapper:
             names: Optional[List[str]] = None) -> ProxyResponse:
         """Handle a request to the ``settings.lookups.refresh_route`` endpoint.
 
-        GET returns each lookup's status; POST refreshes lookups (all, or the
-        given names) and returns the report with the new status. Requests need
+        GET returns the status of each lookup and each catalog. POST with no
+        names refreshes every lookup and no catalog. POST with names refreshes
+        each named lookup, then each named catalog, and merges the two reports:
+        ``refreshed`` and ``failed`` from both, ``rejected`` from lookups, and
+        ``skipped`` if either store was already refreshing. Requests need
         ``Authorization: Bearer <token>``. Blocks during a refresh.
 
         Args:
             method: HTTP method.
             authorization: The Authorization header, or None.
-            names: Lookups to refresh (POST), or None for all.
+            names: Lookups and catalogs to refresh (POST), or None for all lookups.
 
         Returns:
             ProxyResponse: 200 with JSON, 401 without the right token, 404 for
-            an unknown lookup, 405 for other methods.
+            an unknown name, 405 for other methods.
         """
         if self.lookup_endpoint is None:
             return _error_response(404, "Not found")
         if not check_endpoint_token(authorization, self.lookup_endpoint.token):
             return _error_response(401, "Unauthorized")
         method = method.upper()
+        status = {"lookups": self.lookups.status(), "catalogs": self.catalogs.status()}
         if method == "GET":
-            return _json_response({"lookups": self.lookups.status()})
+            return _json_response(status)
         if method != "POST":
             return _error_response(405, "Method not allowed")
-        try:
-            report = self.refresh_lookups(names or None)
-        except ValueError as error:
-            return _error_response(404, str(error))
-        return _json_response({**report, "lookups": self.lookups.status()})
+        if not names:
+            return _json_response({**self.refresh_lookups(), **self._endpoint_status()})
+        unknown = [n for n in names if n not in self.lookups.specs and n not in self.catalogs.specs]
+        if unknown:
+            return _error_response(404, f"Unknown lookup(s) or catalog(s): {', '.join(unknown)}")
+        report = self._refresh_named(names)
+        return _json_response({**report, **self._endpoint_status()})
 
-    def _start_lookups(self) -> None:
-        """Load lookup definitions and run every lookup once (at startup).
+    def _refresh_named(self, names: List[str]) -> Dict[str, Any]:
+        """Refresh the named lookups, then the named catalogs; merge the reports.
+
+        Args:
+            names: Defined lookup and catalog names.
+
+        Returns:
+            refreshed, failed, rejected and skipped, from both stores.
+        """
+        lookup_names = [name for name in names if name in self.lookups.specs]
+        catalog_names = [name for name in names if name in self.catalogs.specs]
+        report: Dict[str, Any] = {"refreshed": [], "failed": {}, "rejected": None,
+                                  "skipped": False}
+        if lookup_names:
+            report.update(self.refresh_lookups(lookup_names))
+        if catalog_names:
+            catalog_report = self.refresh_catalogs(catalog_names)
+            report["refreshed"] = report["refreshed"] + catalog_report["refreshed"]
+            report["failed"] = {**report["failed"], **catalog_report["failed"]}
+            report["skipped"] = report["skipped"] or catalog_report["skipped"]
+        return report
+
+    def _endpoint_status(self) -> Dict[str, Any]:
+        """The status lists the refresh endpoint returns.
+
+        Returns:
+            ``{"lookups": [...], "catalogs": [...]}``.
+        """
+        return {"lookups": self.lookups.status(), "catalogs": self.catalogs.status()}
+
+    def _start_lookups(self, specs: Dict[str, Any]) -> None:
+        """Set the lookup definitions and run every lookup once (at startup).
+
+        Args:
+            specs: Lookup name -> LookupSpec.
 
         Raises:
-            ValueError: If a lookup definition is invalid or a ``required``
-                lookup fails.
+            ValueError: If a ``required`` lookup fails.
         """
-        specs = load_lookup_specs(self.config_dir)
         self.lookups = get_store(self.config_dir)
         self.lookups.configure(specs, LookupContext(
             self.config_dir, self.config, self.settings.get(DUCKDB_SETTINGS_KEY)
@@ -424,6 +544,20 @@ class RouteMapper:
                 raise ValueError(f"Required lookup '{name}' failed: {message}")
             logger.warning("Lookup '%s' failed at startup; starting without its rows: %s",
                            name, message)
+
+    def _start_catalogs(self) -> None:
+        """Load the ``required`` catalogs (at startup).
+
+        Raises:
+            ValueError: If a required catalog fails.
+        """
+        required = [name for name, spec in self.catalog_specs.items() if spec.query.required]
+        if not required:
+            return
+        report = self.catalogs.run(required)
+        for name, message in report["failed"].items():
+            self.catalogs.close()
+            raise ValueError(f"Required catalog '{name}' failed: {message}")
 
     def _check_configs(self) -> Tuple[List[str], List[str]]:
         """Check every served remote and database config (the startup checks).
@@ -447,7 +581,8 @@ class RouteMapper:
         except (ValueError, yaml.YAMLError) as error:
             raise ValueError(f"Shared database config (databases/config.yaml): {error}") from error
         for database_name in database_names:
-            _check_database(database_name, self.config, self.config_dir, shared_file)
+            _check_database(database_name, self.config, self.config_dir, shared_file,
+                            self.catalog_specs)
         _check_names(remote_names, database_names,
                      bool(self.settings.get(ALLOW_NESTED_NAMES_KEY, True)))
         _check_nested_shadowing(remote_names, database_names, self.config, self.config_dir,
@@ -475,14 +610,29 @@ class RouteMapper:
                 return name, full_path[len(name) + 1:]
         return None
 
-    async def _refresh_lookups_forever(self) -> None:
-        """Refresh lookups as they come due, until cancelled."""
+    async def _refresh_forever(self, seconds_until_due: Callable[[], Optional[float]],
+                               refresh: Callable[[], None]) -> None:
+        """Run ``refresh`` in a thread whenever something comes due, until cancelled.
+
+        Args:
+            seconds_until_due: A store's seconds_until_due.
+            refresh: Refreshes what is due, logging instead of raising.
+        """
         while True:
-            wait = self.lookups.seconds_until_due()
+            wait = seconds_until_due()
             if wait is None:
                 return
             await asyncio.sleep(min(max(wait, MIN_REFRESH_WAIT), MAX_REFRESH_WAIT))
-            await asyncio.to_thread(self._refresh_quietly)
+            await asyncio.to_thread(refresh)
+
+    async def _refresh_lookups_forever(self) -> None:
+        """Refresh lookups as they come due, until cancelled."""
+        await self._refresh_forever(self.lookups.seconds_until_due, self._refresh_quietly)
+
+    async def _refresh_catalogs_forever(self) -> None:
+        """Refresh catalogs as they come due, until cancelled."""
+        await self._refresh_forever(self.catalogs.seconds_until_due,
+                                    self._refresh_catalogs_quietly)
 
     def _refresh_quietly(self) -> None:
         """Refresh due lookups, logging instead of raising."""
@@ -490,6 +640,13 @@ class RouteMapper:
             self.refresh_due_lookups()
         except Exception:
             logger.exception("Refreshing lookups failed")
+
+    def _refresh_catalogs_quietly(self) -> None:
+        """Refresh due catalogs, logging instead of raising."""
+        try:
+            self.refresh_due_catalogs()
+        except Exception:
+            logger.exception("Refreshing catalogs failed")
 
     def get_config_metadata(self) -> Dict[str, Any]:
         """Get API metadata from configuration.
@@ -914,10 +1071,19 @@ class RouteMapper:
                 context.columns = await self._postgres.columns(
                     context.connection, sorted({table.uri for table in tables})
                 )
-            sql_query, sql_values, table_refs = build_sql_query_with_tables(
-                route_config, database_config, path_params, query_params,
-                cookies, multi_query_params, shared_config, context, backend.marker
-            )
+            build_args = (route_config, database_config, path_params, query_params, cookies,
+                          multi_query_params, shared_config, context, backend.marker)
+            if _reads_file_from(route_config, database_config, shared_config, context):
+                sql_query, sql_values, table_refs = await asyncio.to_thread(
+                    self._build_with_catalogs, context, build_args
+                )
+            else:
+                # Built on the event loop: the thread pool is shared with DuckDB
+                # queries, which can wait there for a slot, so a route that reads
+                # no catalog must not queue behind them.
+                sql_query, sql_values, table_refs = build_sql_query_with_tables(*build_args)
+        except FileFromError as error:
+            return _error_response(error.status_code, error.message)
         except SqlSelectionError as e:
             return ProxyResponse(
                 status_code=e.status_code,
@@ -932,6 +1098,29 @@ class RouteMapper:
         except (ValueError, yaml.YAMLError):
             return _error_response(500, "SQL query error")
         return backend, sql_query, sql_values, table_refs
+
+    def _build_with_catalogs(
+            self, context: SqlContext, build_args: Tuple[Any, ...]
+    ) -> Tuple[str, List[Optional[str]], List[TableReference]]:
+        """Build a route's SQL with one catalog reader for the whole build.
+
+        Every file-from table of the request reads the same refresh of its
+        catalog. Runs in a worker thread (file queries block).
+
+        Args:
+            context: The request's SQL context (also in ``build_args``); its
+                ``file_from`` is set here.
+            build_args: The arguments of build_sql_query_with_tables.
+
+        Returns:
+            ``(sql, values, table references)``.
+
+        Raises:
+            FileFromError: If a file-from table can't be read for this request.
+        """
+        with self.catalogs.reader() as reader:
+            context.file_from = reader.resolve
+            return build_sql_query_with_tables(*build_args)
 
     def is_remote_name(self, name: str) -> bool:
         """Check if a given name is a configured remote name.
@@ -1244,11 +1433,9 @@ async def _run_database_query(
         200 with the rows, 503 if the database is unavailable, 500 on errors.
     """
     shared_config = shared_file.get(SHARED_CONFIG_KEY, {})
-    # Authenticate every local table plus any shared tables the query
-    # references, then expose [[schema.table]] refs as views.
-    auth_tables = get_local_table_references(database_config, shared_config)
-    local_names = {table.sql_name for table in auth_tables}
-    auth_tables += [ref for ref in table_refs if ref.sql_name not in local_names]
+    auth_tables = _tables_to_authenticate(
+        get_local_table_references(database_config, shared_config), table_refs
+    )
     try:
         columns, rows = await backend.execute(sql, values, auth_tables)
     except DatabaseUnavailableError:
@@ -1268,6 +1455,60 @@ async def _run_database_query(
         {column: _make_json_safe(value) for column, value in zip(columns, row)}
         for row in rows
     ])
+
+
+async def _cancel(task: Optional[asyncio.Task]) -> None:
+    """Cancel a background task and wait for it to end.
+
+    Args:
+        task: The task, or None.
+    """
+    if task is None:
+        return
+    task.cancel()
+    try:
+        await task
+    except (asyncio.CancelledError, Exception):
+        pass
+
+
+def _tables_to_authenticate(local_tables: List[TableReference],
+                            table_refs: List[TableReference]) -> List[TableReference]:
+    """The tables a query's connection gets storage access to (and views for).
+
+    Every local table plus the tables the query references. A referenced
+    table replaces the local entry with the same SQL name: a file-from table
+    is only resolved to its files in the request. A file-from table the
+    request did not resolve has no files and is left out.
+
+    Args:
+        local_tables: The version's own tables.
+        table_refs: The tables the query references, as built.
+
+    Returns:
+        The tables, unique by SQL name.
+    """
+    tables = {table.sql_name: table for table in local_tables}
+    tables.update({table.sql_name: table for table in table_refs})
+    return [table for table in tables.values()
+            if not (table.is_file_from and table.files is None)]
+
+
+def _reads_file_from(route_config: Dict[str, Any], database_config: Dict[str, Any],
+                     shared_config: Dict[str, Any], context: SqlContext) -> bool:
+    """Whether a route can read a file-from table (in any branch).
+
+    Args:
+        route_config: The route, merged with top-level query params.
+        database_config: The version's config.
+        shared_config: The shared ``database`` mapping.
+        context: The request's SQL context (its schema groups).
+
+    Returns:
+        True if one of the route's tables is a file-from table.
+    """
+    tables = route_tables(route_config, database_config, shared_config, context.schema_groups)
+    return any(table.is_file_from for table in tables)
 
 
 def _load_main_config_or_raise(config_path: Optional[str]) -> Dict[str, Any]:
@@ -1372,7 +1613,8 @@ def _check_database(
         database_name: str,
         main_config: Dict[str, Any],
         config_dir: str,
-        shared_file: Dict[str, Any]) -> None:
+        shared_file: Dict[str, Any],
+        catalog_specs: Dict[str, CatalogSpec]) -> None:
     """Load and check every version of a database listed in the main config.
 
     Each version (from a config file or the shared config's ``slugs``) is checked
@@ -1386,6 +1628,7 @@ def _check_database(
         main_config: Main configuration dictionary, for inheritance.
         config_dir: Directory holding the config files.
         shared_file: The loaded shared config (see load_shared_config).
+        catalog_specs: Catalog name -> spec, for the routes' file-from tables.
 
     Raises:
         ValueError: If a config is missing or fails a check. The message names
@@ -1437,6 +1680,8 @@ def _check_database(
                 merged = merge_query_params(route_config, database_config)
                 try:
                     route_engine(merged, database_config, shared_database, schema_groups)
+                    check_file_from_route(merged, database_config, shared_database,
+                                          schema_groups, catalog_specs, version is not None)
                 except ValueError as error:
                     route_name = route_config.get("route", f"routes[{index}]")
                     raise ValueError(f"route '{route_name}': {error}") from error
