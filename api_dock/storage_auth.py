@@ -15,7 +15,7 @@ License: BSD 3-Clause
 import logging
 import os
 import re
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from api_dock.types import TableReference
 
@@ -49,7 +49,10 @@ S3_SECRET_KEYS: tuple = ('region', 'public')
 # Name prefix for per-table, path-scoped S3 secrets.
 S3_SCOPED_SECRET_PREFIX: str = 'api_dock_s3_table'
 
-# Characters that start a glob pattern in a URI; a secret scope stops before them.
+# Characters that start a glob pattern in a URI: a secret scope stops before
+# them, and a catalog row's ``uri`` may not contain them. DuckDB expands
+# ``*``, ``?`` and ``[``; ``{`` is included so that neither use depends on
+# whether a DuckDB version expands braces.
 GLOB_CHARACTERS: str = '*?[{'
 
 
@@ -159,7 +162,11 @@ def setup_table_storage_authentication(
     each S3 table whose ``region``/``public`` differs from that default, adds a
     secret scoped to the table's URI prefix, so tables in different regions or
     with different access settings can be read in a single query. DuckDB uses
-    the secret with the longest matching scope.
+    the secret with the longest matching scope. A file-from table resolved for
+    a request (one with ``files``) gets one secret per bucket of its files,
+    not one per file, when every table in that bucket has the same settings.
+    Otherwise each of its files gets its own secret, so that a bucket-wide
+    secret does not cover another table's files.
 
     Args:
         conn: DuckDB connection object.
@@ -169,28 +176,32 @@ def setup_table_storage_authentication(
         Dictionary mapping backend names (and scoped secret names) to setup
         success status.
     """
-    backends = detect_required_backends([table.uri for table in tables])
+    backends = detect_required_backends([uri for table in tables for uri in table.uris])
     backend_metadata: Dict[str, Dict[str, Any]] = {}
     for table in tables:
-        backend_metadata.setdefault(detect_storage_backend(table.uri), {}).update(table.metadata)
+        for uri in table.uris:
+            backend_metadata.setdefault(detect_storage_backend(uri), {}).update(table.metadata)
 
     results = setup_storage_authentication(conn, backends, backend_metadata)
 
     default_s3 = backend_metadata.get(BACKEND_S3, {})
+    shared_buckets = _buckets_with_one_setting(tables, default_s3)
     scoped_secrets: Dict[str, str] = {}
     for table in tables:
-        if detect_storage_backend(table.uri) != BACKEND_S3:
-            continue
         if not _differs_from_default(table.metadata, default_s3):
             continue
-        scope = _secret_scope(table.uri)
-        if scope in scoped_secrets:
-            continue
-        secret_name = f"{S3_SCOPED_SECRET_PREFIX}_{len(scoped_secrets)}"
-        scoped_secrets[scope] = secret_name
-        results[secret_name] = _setup_s3_auth(
-            conn, table.metadata, secret_name=secret_name, scope=scope
-        )
+        for uri in table.uris:
+            if detect_storage_backend(uri) != BACKEND_S3:
+                continue
+            per_bucket = table.files is not None and _bucket(uri) in shared_buckets
+            scope = _secret_scope(uri, per_bucket=per_bucket)
+            if scope in scoped_secrets:
+                continue
+            secret_name = f"{S3_SCOPED_SECRET_PREFIX}_{len(scoped_secrets)}"
+            scoped_secrets[scope] = secret_name
+            results[secret_name] = _setup_s3_auth(
+                conn, table.metadata, secret_name=secret_name, scope=scope
+            )
 
     return results
 
@@ -216,18 +227,58 @@ def _differs_from_default(metadata: Dict[str, Any], default: Dict[str, Any]) -> 
     )
 
 
-def _secret_scope(uri: str) -> str:
+def _buckets_with_one_setting(tables: List[TableReference],
+                              default: Dict[str, Any]) -> Set[str]:
+    """The S3 buckets in which every table the query reads has the same settings.
+
+    Args:
+        tables: Tables the query may read.
+        default: The merged default S3 metadata for the connection.
+
+    Returns:
+        Buckets (``s3://b/``) where a bucket-wide secret can't cover another
+        table's files with the wrong settings.
+    """
+    settings: Dict[str, Set[Tuple[Any, ...]]] = {}
+    for table in tables:
+        values = tuple(table.metadata.get(key, default.get(key)) for key in S3_SECRET_KEYS)
+        for uri in table.uris:
+            if detect_storage_backend(uri) == BACKEND_S3:
+                settings.setdefault(_bucket(uri), set()).add(values)
+    return {bucket for bucket, found in settings.items() if len(found) == 1}
+
+
+def _bucket(uri: str) -> str:
+    """The bucket part of a URI, as a scope (``s3://b/x/1.parquet`` -> ``s3://b/``).
+
+    Args:
+        uri: The URI.
+
+    Returns:
+        The scheme and bucket, with a trailing slash.
+    """
+    scheme, rest = uri.split('://', 1)
+    return f"{scheme}://{rest.split('/', 1)[0]}/"
+
+
+def _secret_scope(uri: str, per_bucket: bool = False) -> str:
     """Return the path prefix a table's scoped secret should cover.
 
     A plain file URI is its own scope. A glob URI is cut back to the directory
     before the first glob character (``s3://b/owl/**/*.parquet`` -> ``s3://b/owl/``).
+    With ``per_bucket``, the scope is the whole bucket (``s3://b/``): a
+    file-from table can read up to ``max_files`` files, and one secret per
+    file would be too many.
 
     Args:
         uri: The table URI.
+        per_bucket: Scope the secret to the URI's bucket.
 
     Returns:
         Scope prefix for a DuckDB secret.
     """
+    if per_bucket:
+        return _bucket(uri)
     cut = min((uri.find(char) for char in GLOB_CHARACTERS if char in uri), default=-1)
     if cut < 0:
         return uri

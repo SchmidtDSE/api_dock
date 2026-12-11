@@ -117,10 +117,12 @@ def _strip_base_path(wsgi_app: Callable, base_path: str) -> Callable:
 
 
 def _add_lookup_routes(app: Flask, route_mapper: RouteMapper) -> None:
-    """Refresh due lookups in the background, and add the refresh endpoint if configured.
+    """Refresh due lookups and catalogs in the background, and add the refresh endpoint.
 
     Flask has no lifespan to run a refresh loop in, so each request checks
-    whether a lookup is due and, if so, refreshes it in a thread.
+    whether a lookup or a catalog is due and, if so, refreshes it in a thread
+    (one for lookups, one for catalogs). The first request starts loading the
+    catalogs that are not ``required``.
 
     Args:
         app: Flask application instance.
@@ -130,6 +132,7 @@ def _add_lookup_routes(app: Flask, route_mapper: RouteMapper) -> None:
     @app.before_request
     def refresh_due_lookups() -> None:
         route_mapper.refresh_due_lookups_in_background()
+        route_mapper.refresh_due_catalogs_in_background()
 
     endpoint = route_mapper.lookup_endpoint
     if endpoint is None:
@@ -137,7 +140,7 @@ def _add_lookup_routes(app: Flask, route_mapper: RouteMapper) -> None:
 
     @app.route(f"/{endpoint.route}", methods=["GET", "POST"], endpoint="api_dock_lookups")
     def lookups() -> FlaskResponse:
-        """GET: lookup status. POST: refresh lookups (all, or ?name=...)."""
+        """GET: lookup and catalog status. POST: refresh lookups (all), or ?name=... ones."""
         result = route_mapper.lookup_endpoint_response(
             request.method, request.headers.get("Authorization"), request.args.getlist("name")
         )

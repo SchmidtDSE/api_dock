@@ -229,7 +229,8 @@ def build_sql_query_with_tables(
     def expand_tables(text: str) -> str:
         """Expand [[...]] table references, recording each referenced table."""
         return _substitute_table_references(
-            text, database_config, shared_config, table_refs, context, source_columns
+            text, database_config, shared_config, table_refs, context, source_columns,
+            request_values
         )
 
     if path_params is None:
@@ -254,6 +255,9 @@ def build_sql_query_with_tables(
     params = _substitution_params(route_config, path_params, query_params, cookies)
     self_params = _self_params(database_config, context)
     params.update(self_params)
+    request_values = _request_values(
+        route_config, path_params, query_params, multi_query_params, self_params
+    )
 
     # Each piece is bound on its own and pieces are joined in the order they
     # appear in the final SQL, so the value list stays in marker order.
@@ -315,11 +319,16 @@ def duckdb_table_source(reference: TableReference) -> str:
         reference: The resolved table.
 
     Returns:
-        ``'<uri>'`` for a file table, or ``api_dock_pg_<connection>.<schema>.<table>``
-        for a PostgreSQL table (see postgres_catalog).
+        ``'<uri>'`` for a file table, ``read_parquet(['<uri>', ...])`` for a
+        file-from table resolved for a request, or
+        ``api_dock_pg_<connection>.<schema>.<table>`` for a PostgreSQL table
+        (see postgres_catalog).
     """
     if reference.is_postgres:
         return f"{postgres_catalog(reference.connection)}.{reference.uri}"
+    if reference.files is not None:
+        files = ", ".join(_escape_sql_value(uri) for uri in reference.files)
+        return f"read_parquet([{files}])"
     return _escape_sql_value(reference.uri)
 
 
@@ -808,7 +817,8 @@ def _substitute_table_references(
         shared_config: Optional[Dict[str, Any]] = None,
         collected: Optional[Dict[str, TableReference]] = None,
         context: Optional[SqlContext] = None,
-        source_columns: Optional[List[Tuple[str, str]]] = None) -> str:
+        source_columns: Optional[List[Tuple[str, str]]] = None,
+        request_values: Optional[Dict[str, List[str]]] = None) -> str:
     """Substitute [[table_name]] references with table file paths in FROM clauses.
 
     Unqualified tables (version ``tables``, the version's shared schema, or
@@ -829,13 +839,18 @@ def _substitute_table_references(
             keyed by its SQL name.
         context: Request context for union references, or None.
         source_columns: Normalized (fact, column) pairs added to union rows.
+        request_values: The request's values (see _request_values) when SQL
+            is built to run: each file-from table is then resolved to its
+            files through ``context.file_from``. None when only collecting
+            tables: file-from tables are then recorded as they are.
 
     Returns:
         SQL with table references substituted.
 
     Raises:
-        ValueError: If a referenced table is not defined in config, or a union
-            reference is used outside FROM/JOIN.
+        ValueError: If a referenced table is not defined in config, a union
+            reference is used outside FROM/JOIN or includes a file-from table,
+            or SQL to run reads a file-from table with no ``context.file_from``.
     """
     # Find all [[table_name]] references
     table_pattern = r'\[\[([^\]]+)\]\]'
@@ -852,6 +867,7 @@ def _substitute_table_references(
             members, exclude_self = union
             if not in_from_clause:
                 raise ValueError(f"[[{table_name}]] can only be used after FROM/JOIN")
+            _refuse_file_from_members(table_name, members)
             union_sql, used_members = _render_union(
                 members, exclude_self, database_config, context, source_columns or []
             )
@@ -864,6 +880,8 @@ def _substitute_table_references(
 
         if reference is None:
             raise ValueError(f"Table '{table_name}' not found in database configuration")
+        if reference.is_file_from and request_values is not None:
+            reference = _resolve_file_from(reference, context, request_values, collected)
         if collected is not None:
             collected.setdefault(reference.sql_name, reference)
 
@@ -873,7 +891,7 @@ def _substitute_table_references(
             # Full reference for FROM/JOIN clauses
             if reference.qualified:
                 return reference.sql_name
-            if reference.is_postgres:
+            if reference.is_postgres or reference.files is not None:
                 return f"{duckdb_table_source(reference)} AS {reference.name}"
             return f"'{reference.uri}' AS {reference.name}"
         else:
@@ -882,6 +900,56 @@ def _substitute_table_references(
 
     result_sql = re.sub(table_pattern, replace_table_reference, sql)
     return result_sql
+
+
+def _resolve_file_from(
+        reference: TableReference,
+        context: Optional[SqlContext],
+        request_values: Dict[str, List[str]],
+        collected: Optional[Dict[str, TableReference]]) -> TableReference:
+    """The files a file-from table reads for this request.
+
+    A table named twice in the SQL is resolved once.
+
+    Args:
+        reference: A file-from table.
+        context: Request context (its ``file_from`` finds the files), or None.
+        request_values: The request's values.
+        collected: Tables resolved so far in this build, or None.
+
+    Returns:
+        The table with ``files`` set.
+
+    Raises:
+        ValueError: If there is no ``context.file_from`` (no request is served).
+    """
+    known = (collected or {}).get(reference.sql_name)
+    if known is not None and known.files is not None:
+        return known
+    if context is None or context.file_from is None:
+        raise ValueError(
+            f"table '{reference.sql_name}' reads files from catalog "
+            f"'{reference.file_from.catalog}' and can only be read in a request"
+        )
+    return context.file_from(reference, request_values)
+
+
+def _refuse_file_from_members(selector: str, members: List[TableReference]) -> None:
+    """Refuse a union that would include a file-from table.
+
+    Args:
+        selector: Text inside the union's brackets (e.g. "*.detections").
+        members: The union's member tables.
+
+    Raises:
+        ValueError: If a member is a file-from table.
+    """
+    for member in members:
+        if member.is_file_from:
+            raise ValueError(
+                f"[[{selector}]]: table '{member.sql_name}' reads files from a catalog "
+                "and can't be in a union"
+            )
 
 
 def _postgres_table_sql(reference: TableReference, in_from_clause: bool) -> str:
@@ -1403,6 +1471,51 @@ def _self_params(
         f"{SELF_PARAM_PREFIX}name": context.name if context is not None else None,
         f"{SELF_PARAM_PREFIX}version": context.version if context is not None else None,
     }
+
+
+def _request_values(
+        route_config: Dict[str, Any],
+        path_params: Dict[str, str],
+        query_params: Dict[str, str],
+        multi_query_params: Dict[str, List[str]],
+        self_params: Dict[str, Optional[str]]) -> Dict[str, List[str]]:
+    """Every value of the request by param name, for file-from tables.
+
+    A path variable takes only its path value, and a query value counts only
+    for a query param the route declares. Each value can add a file read from
+    storage, so a query string must not change which files a path names.
+    A repeated query key keeps all its values. The ``self.*`` values win over
+    both (an unknown one has no values).
+
+    Args:
+        route_config: The route (its declared ``query_params``).
+        path_params: Path values.
+        query_params: Query values (one per key).
+        multi_query_params: Every value of each repeated query key.
+        self_params: The ``self.*`` values (see _self_params).
+
+    Returns:
+        Param name -> its values.
+    """
+    values = {name: [value] for name, value in path_params.items()}
+    for name in _declared_query_params(route_config):
+        if name not in values and name in query_params:
+            values[name] = list(multi_query_params.get(name) or [query_params[name]])
+    values.update({name: [] if value is None else [value] for name, value in self_params.items()})
+    return values
+
+
+def _declared_query_params(route_config: Dict[str, Any]) -> List[str]:
+    """The names of the query params a route declares.
+
+    Args:
+        route_config: The route, merged with the top-level ``query_params``.
+
+    Returns:
+        Param names, in declaration order.
+    """
+    return [next(iter(item)) for item in route_config.get('query_params') or []
+            if isinstance(item, dict) and len(item) == 1]
 
 
 def _substitute_variables_raw(template: str, params: Dict[str, str]) -> str:

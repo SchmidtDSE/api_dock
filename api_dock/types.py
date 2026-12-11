@@ -12,7 +12,14 @@ License: BSD 3-Clause
 # IMPORTS
 #
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Tuple, Union
+
+
+#
+# CONSTANTS
+#
+# The most files a file-from table reads for one request, when it sets no ``max_files``.
+DEFAULT_MAX_FILES: int = 50
 
 
 #
@@ -117,6 +124,35 @@ class ListingSpec:
     include: Any = True
 
 
+@dataclass(frozen=True)
+class FileFromSpec:
+    """The settings of a file-from table (``{file_from: <catalog>, ...}``).
+
+    Attributes:
+        catalog: The catalog whose rows name the files.
+        values: Catalog column -> fixed text a row must have.
+        params: Catalog column -> request param (or ``self.*``) whose values
+            a row must have.
+        max_files: ``max_files`` as written in the config, or None when not
+            written (a table with only ``values`` may not write it, even as
+            the default).
+    """
+
+    catalog: str
+    values: Dict[str, str]
+    params: Dict[str, str]
+    max_files: Optional[int] = None
+
+    @property
+    def limit(self) -> int:
+        """The most files one request may read.
+
+        Returns:
+            ``max_files``, or DEFAULT_MAX_FILES when it is not written.
+        """
+        return DEFAULT_MAX_FILES if self.max_files is None else self.max_files
+
+
 @dataclass
 class TableReference:
     """A resolved ``[[table]]`` reference used by a database route's SQL.
@@ -137,6 +173,9 @@ class TableReference:
             inlined as ``'<uri>' AS table``.
         connection: Name of the PostgreSQL connection (``database.connections``)
             for a PostgreSQL table; None for a file table.
+        file_from: For a file-from table, its settings; its ``uri`` is then "".
+        files: For a file-from table resolved for a request, the files it
+            reads; None before that and for other tables.
     """
 
     name: str
@@ -145,6 +184,18 @@ class TableReference:
     schema: Optional[str] = None
     qualified: bool = False
     connection: Optional[str] = None
+    file_from: Optional[FileFromSpec] = None
+    files: Optional[List[str]] = None
+
+    @property
+    def is_file_from(self) -> bool:
+        """True for a file-from table."""
+        return self.file_from is not None
+
+    @property
+    def uris(self) -> List[str]:
+        """Every file the table reads: its ``files`` when resolved, else its ``uri``."""
+        return self.files if self.files is not None else [self.uri]
 
     @property
     def is_postgres(self) -> bool:
@@ -178,6 +229,11 @@ class SqlContext:
             None when it runs on DuckDB. Decides how ``[[table]]`` is written.
         columns: For native PostgreSQL queries: PostgreSQL table name ->
             ``(column, type)`` pairs, used to line up union members.
+        file_from: Finds the files of a file-from table for this request:
+            called with the table and the request's values (param name -> its
+            values, ``self.*`` included), it returns the table with ``files``
+            set. None when no request is being served; SQL that reads a
+            file-from table is then refused.
     """
 
     name: Optional[str] = None
@@ -186,3 +242,4 @@ class SqlContext:
     schema_sources: Dict[str, Tuple[str, Optional[str]]] = field(default_factory=dict)
     connection: Optional[str] = None
     columns: Dict[str, List[Tuple[str, str]]] = field(default_factory=dict)
+    file_from: Optional[Callable[[TableReference, Dict[str, List[str]]], TableReference]] = None
