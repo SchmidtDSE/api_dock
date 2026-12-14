@@ -101,6 +101,13 @@ GLOB_CHARACTERS_TEXT: str = ", ".join(GLOB_CHARACTERS[:-1]) + " or " + GLOB_CHAR
 
 TEXT_TYPE: str = "VARCHAR"
 
+# DuckDB threads for a catalog refresh, whatever ``settings.duckdb`` sets. The
+# sorted write's peak memory grows with threads (1M rows on Linux: ~890 MB with
+# 12 threads, ~220 MB with 1), and every worker process refreshes at about the
+# same time, so the peaks add up. One thread is slower (0.32 s vs 0.12 s) but
+# runs in the background and leaves the other cores to requests.
+REFRESH_THREADS: int = 1
+
 # A file-from table reads its files with read_parquet, so a row's ``uri`` must
 # name a parquet file. Another format would pass every refresh check and then
 # fail every request that reads it.
@@ -941,7 +948,9 @@ def _check_one_file_per_values(catalog: str, table: str, columns: List[str],
 def _write_file(spec: CatalogSpec, context: LookupContext, path: str) -> None:
     """Run a catalog's SQL and write its columns and ``uri`` to a new file.
 
-    The connection, and its query slot, are released when this returns.
+    The connection runs with REFRESH_THREADS threads. It is a new connection,
+    so request queries keep their threads. The connection, and its query
+    slot, are released when this returns.
 
     Args:
         spec: The catalog.
@@ -953,6 +962,7 @@ def _write_file(spec: CatalogSpec, context: LookupContext, path: str) -> None:
     """
     sql, values, tables = lookup_query(spec.query, context)
     with lookup_backend(context).connection(tables) as conn:
+        conn.execute(f"SET threads = {REFRESH_THREADS}")
         relation = conn.sql(sql, params=values)
         _check_types(spec, catalog_files.column_types(relation))
         catalog_files.write_sorted(relation, spec.columns + [URI_COLUMN], path)

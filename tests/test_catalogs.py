@@ -532,6 +532,25 @@ class TestFilesOwnership:
         assert list(tmp_path.glob("api_dock_catalogs_*")) == []
 
 
+def test_refresh_writes_with_one_thread(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    backend = DuckDBBackend({"threads": 4})
+    store = _store(tmp_path, backend=backend)
+    seen: List[int] = []
+    original = catalog_files.write_sorted
+
+    def record(relation: Any, columns: List[str], path: str) -> None:
+        seen.append(relation.query("r", "SELECT current_setting('threads')").fetchone()[0])
+        original(relation, columns, path)
+
+    monkeypatch.setattr(catalog_files, "write_sorted", record)
+    assert store.run()["refreshed"] == ["k"]
+    assert seen == [1]
+    # Request queries keep the configured threads.
+    with backend.connection([]) as conn:
+        assert conn.execute("SELECT current_setting('threads')").fetchone()[0] == 4
+
+
 def test_sql_refresh_releases_slot_before_checks(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     backend = DuckDBBackend({"max_concurrent_queries": 1})
