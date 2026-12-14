@@ -37,6 +37,15 @@
 #       sslmode: verify-full
 #   orders: {connection: warehouse, table: public.orders}
 #
+#   # a file-from table: the files of every `site_files` catalog row (below)
+#   # that matches the request; a route that reads [[site_readings]] must
+#   # supply {{site}} (?site=a&site=b reads both sites' files)
+#   site_readings:
+#     file_from: site_files
+#     values: {kind: readings}      # fixed text a row must have
+#     params: {site_id: site}       # request param a row must match
+#     max_files: 50                 # the most files one request reads (default 50)
+#
 #   # schemas: [[items_v1.items]] from any route, or [[items]] from a version
 #   # config that sets `schema: items_v1`
 #   schema:
@@ -88,6 +97,17 @@
 #   #   remote: example_remote
 #   #   path: deployments
 #   #   rows: data.items            # where the list is in the JSON
+#
+# # catalogs: local copies of an SQL query result whose rows name files (`uri`),
+# # kept on the server's disk and refreshed like lookups; a file-from table reads
+# # the files whose rows match the request
+# catalogs:
+#   site_files:
+#     sql: SELECT site_id, kind, uri FROM [[file_index]]
+#     columns: [site_id, kind]        # text columns a file-from table can match on
+#     key: [site_id, kind]            # optional, recommended: these values are unique
+#     refresh: 1d                     # omit to load only at startup
+#     allow: ["s3://your-bucket/files/"]   # every uri must start with one of these
 #
 # # routes and query_params added to EVERY database/version config. A version
 # # config's own route with the same shape (or query param with the same name)

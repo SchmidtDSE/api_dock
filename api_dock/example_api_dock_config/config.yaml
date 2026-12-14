@@ -31,6 +31,8 @@ settings:
   # lookups:                  # Manual lookup refresh endpoint (GET status, POST refresh)
   #   refresh_route: /admin/lookups
   #   token: env:API_DOCK_ADMIN_TOKEN   # requests send "Authorization: Bearer <token>"
+  # catalogs:
+  #   directory: /var/lib/api_dock   # catalog files (default: system temp; avoid tmpfs)
 
 # Global route restrictions — applied to all remotes unless overridden per-remote.
 # Uncomment to block DELETE on every remote:

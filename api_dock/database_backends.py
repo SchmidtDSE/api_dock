@@ -17,7 +17,8 @@ import asyncio
 import re
 import threading
 from abc import ABC, abstractmethod
-from typing import Any, Dict, List, Optional, Tuple
+from contextlib import contextmanager
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 from api_dock.postgres_config import connection_options, conninfo, resolve_settings
 from api_dock.sql_builder import build_schema_view_statements, postgres_catalog, SQL_MARKER
@@ -142,22 +143,20 @@ class DuckDBBackend(DatabaseBackend):
         """
         return await asyncio.to_thread(self._execute_in_thread, sql, values, tables)
 
-    def _execute_in_thread(
-            self,
-            sql: str,
-            values: List[Optional[str]],
-            tables: List[TableReference]) -> QueryResult:
-        """Open a connection, set it up, run SQL, fetch every row and close it.
+    @contextmanager
+    def connection(self, tables: List[TableReference]) -> Iterator[Any]:
+        """A set-up DuckDB connection that holds one ``max_concurrent_queries`` slot.
 
-        Honors max_concurrent_queries by waiting for a free slot first.
+        Waits for a free slot, opens an in-memory connection, and applies the
+        ``settings.duckdb`` statements, attached PostgreSQL connections,
+        storage authentication and schema views. On exit, closes the
+        connection and releases the slot.
 
         Args:
-            sql: SQL text with a ``?`` marker per bound value.
-            values: Values for the markers, in marker order.
-            tables: The tables the query may read.
+            tables: The tables the connection may read.
 
-        Returns:
-            Tuple of the column names and every row.
+        Yields:
+            The DuckDB connection.
         """
         import duckdb
 
@@ -174,17 +173,37 @@ class DuckDBBackend(DatabaseBackend):
                 )
                 for statement in build_schema_view_statements(tables):
                     conn.execute(statement)
-                try:
-                    rows = conn.execute(sql, values).fetchall()
-                except duckdb.ConversionException as error:
-                    raise DatabaseValueError(first_message_line(error)) from error
-                columns = [desc[0] for desc in conn.description] if conn.description else []
-                return columns, rows
+                yield conn
             finally:
                 conn.close()
         finally:
             if self._slots is not None:
                 self._slots.release()
+
+    def _execute_in_thread(
+            self,
+            sql: str,
+            values: List[Optional[str]],
+            tables: List[TableReference]) -> QueryResult:
+        """Run SQL on a new connection (see connection) and fetch every row.
+
+        Args:
+            sql: SQL text with a ``?`` marker per bound value.
+            values: Values for the markers, in marker order.
+            tables: The tables the query may read.
+
+        Returns:
+            Tuple of the column names and every row.
+        """
+        import duckdb
+
+        with self.connection(tables) as conn:
+            try:
+                rows = conn.execute(sql, values).fetchall()
+            except duckdb.ConversionException as error:
+                raise DatabaseValueError(first_message_line(error)) from error
+            columns = [desc[0] for desc in conn.description] if conn.description else []
+            return columns, rows
 
     def _attach_postgres(self, conn: Any, tables: List[TableReference]) -> None:
         """Attach each PostgreSQL connection the query's tables use, read-only.

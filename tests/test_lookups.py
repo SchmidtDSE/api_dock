@@ -16,10 +16,13 @@ License: BSD 3-Clause
 # IMPORTS
 #
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
+from unittest.mock import MagicMock
 
 import pytest
 import yaml
+
+from api_dock import lookups
 
 from api_dock.config import find_remote_config, get_database_names, get_inline_remote_configs
 from api_dock.database_config import (
@@ -40,6 +43,7 @@ from api_dock.lookups import (
     parse_lookups,
     RowTemplateError,
 )
+from api_dock.route_mapper import RouteMapper
 
 
 #
@@ -123,6 +127,10 @@ class TestParseLookups:
     def test_invalid(self, raw: Any, message: str) -> None:
         with pytest.raises(ValueError, match=message):
             parse_lookups(raw, "test.yaml")
+
+    def test_sql_variables_message(self) -> None:
+        with pytest.raises(ValueError, match="lookup 'x': SQL can't use"):
+            parse_lookups({"x": {"sql": "SELECT {{id}}"}}, "test.yaml")
 
     def test_duplicate_across_files(self, tmp_path: Path) -> None:
         _write(tmp_path / "databases" / "config.yaml", {"lookups": {"x": {"sql": "SELECT 1"}}})
@@ -439,6 +447,54 @@ class TestRemoteExpansion:
                                    "url": "https://v1.example.org"}
 
 
+class TestBackend:
+    """Which DuckDB backend SQL lookups run on."""
+
+    def test_sql_lookup_uses_the_mapper_backend(self, tmp_path: Path) -> None:
+        mapper = _backend_mapper(tmp_path, {"max_concurrent_queries": 1})
+        slots = MagicMock()
+        mapper.duckdb_backend._slots = slots
+        mapper.refresh_lookups()
+        slots.acquire.assert_called_once()
+
+    def test_startup_lookups_use_a_local_backend(
+            self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        seen: List[Any] = []
+        original = lookups.lookup_backend
+
+        def record(context: LookupContext) -> Any:
+            seen.append(context.backend)
+            return original(context)
+
+        monkeypatch.setattr(lookups, "lookup_backend", record)
+        _backend_mapper(tmp_path)
+        assert seen == [None]
+
+    def test_each_mapper_refreshes_on_its_own_backend(self, tmp_path: Path) -> None:
+        # Mappers on one config directory share a lookup store; each mapper's
+        # refresh still runs on that mapper's backend.
+        first = _backend_mapper(tmp_path, {"max_concurrent_queries": 1})
+        second = RouteMapper(str(tmp_path / "config.yaml"))
+        first.duckdb_backend._slots = MagicMock()
+        second.duckdb_backend._slots = MagicMock()
+        first.refresh_lookups()
+        first.duckdb_backend._slots.acquire.assert_called_once()
+        second.duckdb_backend._slots.acquire.assert_not_called()
+
+    def test_run_with_a_backend_keeps_the_store_context(self) -> None:
+        store = _store(rows={"runs": RUNS})
+        context = store.context
+        store.run(backend=MagicMock())
+        assert store.context is context
+
+    def test_filled_connection_reaches_requests(self, tmp_path: Path) -> None:
+        mapper = _backend_mapper(tmp_path, connections={
+            "pg": {"host": "{{lookup.conn.host}}", "dbname": "x"},
+        })
+        assert mapper.connections["pg"]["host"] == "db.example.org"
+        assert mapper.duckdb_backend.connections["pg"]["host"] == "db.example.org"
+
+
 #
 # INTERNAL
 #
@@ -484,3 +540,17 @@ def _remote_lookup(root: Path, rows: List[Dict[str, Any]], remotes: Dict[str, An
     store = get_store(str(root))
     store.configure(load_lookup_specs(str(root)), LookupContext(str(root)))
     store.set_rows("hosts", rows)
+
+
+def _backend_mapper(root: Path, duckdb_options: Optional[Dict[str, Any]] = None,
+                    connections: Optional[Dict[str, Any]] = None) -> RouteMapper:
+    database: Dict[str, Any] = {}
+    if connections:
+        database["connections"] = connections
+    _write(root / "databases" / "config.yaml", {
+        "lookups": {"conn": {"sql": "SELECT 'db.example.org' AS host"}},
+        "database": database,
+    })
+    _write(root / "config.yaml", {"name": "t", "databases": [],
+                                  "settings": {"duckdb": duckdb_options or {}}})
+    return RouteMapper(str(root / "config.yaml"))

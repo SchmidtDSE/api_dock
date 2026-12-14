@@ -22,6 +22,7 @@ import click
 import uvicorn
 import yaml
 
+from api_dock.catalogs import describe_files, file_from_label
 from api_dock.config import load_main_config
 from api_dock.config_discovery import find_config, init_config
 from api_dock.config import find_remote_config, get_remote_versions, is_versioned_remote
@@ -33,6 +34,7 @@ from api_dock.database_config import (
     load_database_config,
     load_shared_config,
     merge_query_params,
+    resolve_table_reference,
     SCHEMA_GROUPS_KEY,
     SHARED_CONFIG_KEY,
 )
@@ -198,7 +200,9 @@ def describe(config_name: Optional[str]) -> None:
         sys.exit(1)
 
     try:
-        mapper = RouteMapper(config_path)
+        # Catalogs are not loaded: a required one would read its whole source
+        # just to print the config.
+        mapper = RouteMapper(config_path, open_catalogs=False)
     except Exception as error:
         click.echo(f"Error loading configuration: {error}", err=True)
         sys.exit(1)
@@ -397,7 +401,8 @@ def decrypt(ciphertext: str, method: str, key_id: Optional[str], region: str, ke
 
 @cli.command()
 @click.argument("config_name", required=False)
-@click.option("--name", "names", multiple=True, help="Lookup to run or refresh (repeatable)")
+@click.option("--name", "names", multiple=True,
+              help="Lookup to run or refresh, or with --url a catalog to refresh (repeatable)")
 @click.option("--rows", "max_rows", default=DEFAULT_LOOKUP_ROWS, show_default=True,
               help="Rows to print per lookup (local runs)")
 @click.option("--url", help="Endpoint of a running server (settings.lookups.refresh_route), "
@@ -412,8 +417,10 @@ def lookups(config_name: Optional[str], names: Tuple[str, ...], max_rows: int,
     CONFIG_NAME: Optional config name (default: config.yaml)
 
     Without --url, runs each lookup in the config and prints its first rows,
-    which is handy for checking a lookup before starting the server. With
-    --url, shows the server's lookup status, or refreshes them with --refresh.
+    which is handy for checking a lookup before starting the server (catalogs
+    are not run). With --url, shows the server's lookup and catalog status, or
+    refreshes with --refresh: every lookup, or the lookups and catalogs named
+    with --name. A catalog refreshes only when it is named.
 
     \b
     Examples:
@@ -421,6 +428,7 @@ def lookups(config_name: Optional[str], names: Tuple[str, ...], max_rows: int,
       api-dock lookups --name model_runs --rows 20
       api-dock lookups --url http://localhost:8000/admin/lookups
       api-dock lookups --url http://localhost:8000/admin/lookups --refresh --name model_runs
+      api-dock lookups --url http://localhost:8000/admin/lookups --refresh --name file_index
     """
     if url:
         sys.exit(_server_lookups(url, token, refresh, list(names)))
@@ -529,9 +537,9 @@ def _describe_database(name: str, version: Optional[str], mapper: RouteMapper,
     if tables:
         click.echo("    Tables:")
         for table_name, table in tables.items():
-            click.echo(f"      {table_name}: {table}")
+            click.echo(f"      {table_name}: {_table_text(table_name, db_config, table)}")
     shared = shared_file.get(SHARED_CONFIG_KEY) or {}
-    context = SqlContext(name=name, version=version,
+    context = SqlContext(name=name, version=version, file_from=describe_files,
                          schema_groups=shared_file.get(SCHEMA_GROUPS_KEY) or {},
                          schema_sources=get_schema_sources(mapper.database_names,
                                                            mapper.config_dir))
@@ -554,14 +562,34 @@ def _describe_database(name: str, version: Optional[str], mapper: RouteMapper,
         click.echo("        " + str(sql).replace('\n', '\n        '))
 
 
+def _table_text(table_name: str, db_config: dict, table: Any) -> str:
+    """A version's own table as text: its definition, or a file-from table's label.
+
+    Args:
+        table_name: Table name.
+        db_config: The version database configuration.
+        table: The table's definition.
+
+    Returns:
+        Text for the ``Tables:`` section.
+    """
+    reference = resolve_table_reference(table_name, db_config)
+    if reference is not None and reference.is_file_from:
+        return file_from_label(reference.file_from)
+    return str(table)
+
+
 def _server_lookups(url: str, token: Optional[str], refresh: bool, names: list) -> int:
-    """Show or refresh lookups on a running server.
+    """Show or refresh lookups and catalogs on a running server.
+
+    The server's whole answer is printed: the report, then the ``lookups`` and
+    ``catalogs`` lists.
 
     Args:
         url: The server's lookup endpoint.
         token: Bearer token.
         refresh: POST (refresh) instead of GET (status).
-        names: Lookups to refresh (empty: all).
+        names: Lookups and catalogs to refresh (empty: all lookups, no catalog).
 
     Returns:
         Exit code: 0 on success, 1 otherwise.

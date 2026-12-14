@@ -16,6 +16,7 @@ License: BSD 3-Clause
 # IMPORTS
 #
 import asyncio
+import json
 import time
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
@@ -209,6 +210,73 @@ class TestEndpoint:
         assert client.get("/birdnet/").get_json() == {"versions": ["2.4", "3.0", "10.0"]}
 
 
+class TestEndpointWithCatalogs:
+    """The refresh route also refreshes catalogs, when they are named."""
+
+    def test_plain_post_refreshes_lookups_only(self, tmp_path: Path,
+                                               monkeypatch: pytest.MonkeyPatch) -> None:
+        mapper = _with_catalog(tmp_path, monkeypatch)
+        body = _endpoint(mapper, "POST")
+        assert body["refreshed"] == ["runs"]
+        assert mapper.catalogs.results["c"].attempted_at is None
+        assert [entry["name"] for entry in body["catalogs"]] == ["c"]
+
+    def test_refresh_lookup_and_catalog_by_name(self, tmp_path: Path,
+                                                monkeypatch: pytest.MonkeyPatch) -> None:
+        mapper = _with_catalog(tmp_path, monkeypatch)
+        response = mapper.lookup_endpoint_response("POST", f"Bearer {TOKEN}", ["c", "runs"])
+        assert response.status_code == 200
+        body = json.loads(response.content)
+        assert body["refreshed"] == ["runs", "c"]
+        assert body["failed"] == {} and body["rejected"] is None and body["skipped"] is False
+        assert body["lookups"][0]["name"] == "runs"
+        assert body["catalogs"][0]["rows"] == 1
+
+    def test_refresh_unknown_name(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        mapper = _with_catalog(tmp_path, monkeypatch)
+        response = mapper.lookup_endpoint_response("POST", f"Bearer {TOKEN}", ["c", "nope"])
+        assert response.status_code == 404 and "nope" in json.loads(response.content)["error"]
+        assert mapper.catalogs.results["c"].attempted_at is None
+
+    def test_status_lists_catalogs(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        mapper = _with_catalog(tmp_path, monkeypatch)
+        body = _endpoint(mapper, "GET")
+        assert body["catalogs"][0]["name"] == "c"
+        assert body["lookups"] == mapper.lookups.status()
+        assert set(body) == {"lookups", "catalogs"}
+
+    def test_lookup_refresh_runs_while_catalog_busy(
+            self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        mapper = _with_catalog(tmp_path, monkeypatch)
+        mapper.catalogs._refreshing = True
+        body = _endpoint(mapper, "POST", ["runs"])
+        assert body["refreshed"] == ["runs"] and body["skipped"] is False
+
+    def test_busy_store_is_skipped(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        mapper = _with_catalog(tmp_path, monkeypatch)
+        mapper.catalogs._refreshing = True
+        body = _endpoint(mapper, "POST", ["c"])
+        assert body["skipped"] is True and body["refreshed"] == []
+
+    def test_rejected_lookups_do_not_stop_catalogs(
+            self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        mapper = _with_catalog(tmp_path, monkeypatch, schema_by_name=True)
+        _catalog(tmp_path, RUNS + [("owl", "1.0", "missing", "r5", ["f"])])
+        body = _endpoint(mapper, "POST", ["runs", "c"])
+        assert "owl" in body["rejected"]
+        assert body["refreshed"] == ["c"]
+
+    def test_released_methods_refresh_lookups_only(
+            self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        mapper = _with_catalog(tmp_path, monkeypatch, refresh="1s")
+        assert mapper.catalogs.due() == ["c"]
+        monkeypatch.setattr(time, "time", lambda: _real_time() + 5)
+        assert mapper.refresh_due_lookups()["refreshed"] == ["runs"]
+        assert mapper.catalogs.results["c"].attempted_at is None
+        assert mapper.refresh_lookups()["refreshed"] == ["runs"]
+        assert mapper.catalogs.results["c"].attempted_at is None
+
+
 class TestBackgroundRefresh:
     """Lookups with ``refresh`` are re-run as they come due."""
 
@@ -264,6 +332,28 @@ class TestRemoteVersions:
 #
 # INTERNAL
 #
+_real_time = time.time
+
+
+def _with_catalog(root: Path, monkeypatch: pytest.MonkeyPatch, **kwargs: Any) -> RouteMapper:
+    """A mapper with lookup 'runs', catalog 'c' (not loaded yet) and the refresh route."""
+    monkeypatch.setenv("LOOKUP_ADMIN_TOKEN", TOKEN)
+    uri = str(root / "runs" / "r1" / "detections.parquet")
+    catalog = {"sql": f"SELECT 'x' AS site_id, '{uri}' AS uri", "columns": ["site_id"],
+               "allow": [str(root / "runs") + "/"]}
+    main = {"settings": {
+        "lookups": {"refresh_route": "/admin/lookups", "token": "env:LOOKUP_ADMIN_TOKEN"},
+        "catalogs": {"directory": str(root)},
+    }}
+    return _mapper(root, main=main, catalogs={"c": catalog}, **kwargs)
+
+
+def _endpoint(mapper: RouteMapper, method: str, names: Optional[List[str]] = None) -> Any:
+    response = mapper.lookup_endpoint_response(method, f"Bearer {TOKEN}", names)
+    assert response.status_code == 200, response.content
+    return json.loads(response.content)
+
+
 def _write(path: Path, data: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(yaml.safe_dump(data, sort_keys=False))
@@ -286,7 +376,7 @@ def _catalog(root: Path, runs: List[Tuple[str, str, str, str, List[str]]]) -> No
 
 def _setup(root: Path, main: Optional[Dict[str, Any]] = None, refresh: Any = None,
            required: bool = False, schema_by_name: bool = False,
-           runs: Optional[List[Any]] = None) -> None:
+           runs: Optional[List[Any]] = None, catalogs: Optional[Dict[str, Any]] = None) -> None:
     _catalog(root, RUNS if runs is None else runs)
     lookup: Dict[str, Any] = {
         "sql": "SELECT model, version, schema, uri FROM [[catalog]] ORDER BY model, version",
@@ -306,6 +396,7 @@ def _setup(root: Path, main: Optional[Dict[str, Any]] = None, refresh: Any = Non
         schemas = {}
     _write(root / "databases" / "config.yaml", {
         "lookups": {"runs": lookup},
+        "catalogs": catalogs or {},
         "database": {"catalog": str(root / "catalog.parquet"), "schema": schemas},
         "slugs": [{"from": "runs", "name": "{{row.model}}", "version": "{{row.version}}",
                    "schema": schema}],

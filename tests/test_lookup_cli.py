@@ -66,10 +66,13 @@ class TestServer:
     """``--url``: the server's lookup endpoint."""
 
     def test_status_and_refresh(self, http_server: Any) -> None:
-        http_server.body = {"lookups": [{"name": "runs", "rows": 3}]}
+        http_server.body = {"lookups": [{"name": "runs", "rows": 3}],
+                            "catalogs": [{"name": "files", "rows": 7}]}
         url = f"{http_server.url}/admin/lookups"
         result = CliRunner().invoke(cli, ["lookups", "--url", url, "--token", "t"])
         assert result.exit_code == 0 and '"rows": 3' in result.output
+        assert result.output.index('"lookups"') < result.output.index('"catalogs"')
+        assert '"rows": 7' in result.output
         assert http_server.requests[-1]["headers"]["Authorization"] == "Bearer t"
 
     def test_token_from_env(self, http_server: Any, monkeypatch: pytest.MonkeyPatch) -> None:

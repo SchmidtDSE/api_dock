@@ -26,7 +26,7 @@ import yaml
 from fastapi.testclient import TestClient
 
 from api_dock import fast_api, flask_api
-from api_dock.database_backends import parse_duckdb_settings
+from api_dock.database_backends import DuckDBBackend, parse_duckdb_settings
 from api_dock.route_mapper import (
     _filter_request_headers,
     normalize_base_path,
@@ -187,6 +187,21 @@ class TestQueryExecution:
         result = await mapper.map_database_route("db", "broken")
         assert result.status_code == 500
         assert mapper.duckdb_backend._slots.acquire(blocking=False)
+
+
+class TestQueryRuntime:
+    """``DuckDBBackend.connection``: a set-up connection that holds a slot."""
+
+    def test_connection_holds_a_slot(self) -> None:
+        backend = DuckDBBackend({"max_concurrent_queries": 1})
+        with backend.connection([]):
+            assert not backend._slots.acquire(blocking=False)
+        assert backend._slots.acquire(blocking=False)
+
+    def test_connection_applies_settings(self) -> None:
+        backend = DuckDBBackend({"threads": 1})
+        with backend.connection([]) as conn:
+            assert conn.execute("SELECT current_setting('threads')").fetchone()[0] == 1
 
 
 class TestBasePathApps:

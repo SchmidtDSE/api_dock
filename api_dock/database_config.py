@@ -44,7 +44,7 @@ from api_dock.sql_template_check import (
     check_commented_variables,
     check_quoted_variables,
 )
-from api_dock.types import TableReference
+from api_dock.types import FileFromSpec, TableReference
 
 
 #
@@ -65,6 +65,17 @@ SHARED_SCHEMA_KEY: str = "schema"
 SHARED_CONNECTIONS_KEY: str = "connections"
 TABLE_CONNECTION_KEY: str = "connection"
 POSTGRES_TABLE_KEY: str = "table"
+
+# A file-from table (``{file_from: <catalog>, values: ..., params: ...}``)
+# reads the files of the catalog rows that match each request. These keys are
+# its settings, never storage metadata.
+TABLE_FILE_FROM_KEY: str = "file_from"
+TABLE_VALUES_KEY: str = "values"
+TABLE_PARAMS_KEY: str = "params"
+TABLE_MAX_FILES_KEY: str = "max_files"
+FILE_FROM_KEYS: frozenset = frozenset({
+    TABLE_FILE_FROM_KEY, TABLE_VALUES_KEY, TABLE_PARAMS_KEY, TABLE_MAX_FILES_KEY,
+})
 
 # Keys of the shared ``database`` mapping that are not global tables.
 SHARED_RESERVED_KEYS: frozenset = frozenset({
@@ -494,13 +505,14 @@ def resolve_table_reference(
             return None
         return TableReference(
             name=name, uri=entry[0], metadata=entry[1], connection=entry[2],
-            schema=schema_name, qualified=True
+            schema=schema_name, qualified=True, file_from=entry[3]
         )
 
     entry = _table_entry((database_config.get("tables") or {}).get(table_name), defaults)
     if entry is not None:
         return TableReference(
-            name=table_name, uri=entry[0], metadata=entry[1], connection=entry[2]
+            name=table_name, uri=entry[0], metadata=entry[1], connection=entry[2],
+            file_from=entry[3]
         )
 
     schema_name = database_config.get(DATABASE_SCHEMA_KEY)
@@ -509,14 +521,15 @@ def resolve_table_reference(
         if entry is not None:
             return TableReference(
                 name=table_name, uri=entry[0], metadata=entry[1], connection=entry[2],
-                schema=schema_name
+                schema=schema_name, file_from=entry[3]
             )
 
     if table_name not in SHARED_RESERVED_KEYS:
         entry = _table_entry(shared.get(table_name), defaults)
         if entry is not None:
             return TableReference(
-                name=table_name, uri=entry[0], metadata=entry[1], connection=entry[2]
+                name=table_name, uri=entry[0], metadata=entry[1], connection=entry[2],
+                file_from=entry[3]
             )
 
     return None
@@ -652,7 +665,7 @@ def check_table_definitions(
         entry = _table_entry(table_def, defaults)
         if entry is None or not (isinstance(table_def, dict) and POSTGRES_TABLE_KEY in table_def):
             continue
-        uri, _, connection = entry
+        uri, _, connection, _ = entry
         prefix = f"{location}: table '{table_name}'"
         if connection is None:
             raise ValueError(f"{prefix} needs a '{TABLE_CONNECTION_KEY}' (or one in meta)")
@@ -1509,37 +1522,65 @@ def _route_shape(pattern: Any) -> str:
 
 def _table_entry(
         table_def: Any,
-        defaults: Dict[str, Any]) -> Optional[Tuple[str, Dict[str, Any], Optional[str]]]:
-    """Split a table definition into its location, metadata and connection.
+        defaults: Dict[str, Any]
+) -> Optional[Tuple[str, Dict[str, Any], Optional[str], Optional[FileFromSpec]]]:
+    """Split a table definition into its location, metadata, connection and file-from settings.
 
     A string or a dict with ``uri``/``path`` is a file table; a dict with
     ``table`` is a PostgreSQL table, whose connection comes from the table or,
-    failing that, from ``meta``. File tables never get a connection.
+    failing that, from ``meta``; a dict with ``file_from`` is a file-from
+    table, whose URI is "" (its files are found for each request). File and
+    file-from tables never get a connection.
 
     Args:
-        table_def: A URI string, a dict with ``uri``/``path`` plus metadata, or a
-            dict with ``table`` (and ``connection``) for a PostgreSQL table.
+        table_def: A URI string, a dict with ``uri``/``path`` plus metadata, a
+            dict with ``table`` (and ``connection``) for a PostgreSQL table, or
+            a dict with ``file_from`` for a file-from table.
         defaults: Shared ``meta`` defaults; the table's own keys override them.
 
     Returns:
         Tuple of (uri or PostgreSQL table name, metadata, connection name or
-        None), or None if the definition has neither a URI nor a table name.
+        None, file-from settings or None), or None if the definition is none
+        of these.
     """
     file_defaults = {k: v for k, v in defaults.items() if k != TABLE_CONNECTION_KEY}
     if isinstance(table_def, str):
-        return (table_def, file_defaults, None)
+        return (table_def, file_defaults, None, None)
     if not isinstance(table_def, dict):
         return None
+    if TABLE_FILE_FROM_KEY in table_def:
+        own = {k: v for k, v in table_def.items() if k not in FILE_FROM_KEYS}
+        return ("", {**file_defaults, **own}, None, _file_from_spec(table_def))
     if POSTGRES_TABLE_KEY in table_def:
         metadata = {**defaults, **table_def}
         connection = metadata.pop(TABLE_CONNECTION_KEY, None)
         table = metadata.pop(POSTGRES_TABLE_KEY)
-        return (str(table), metadata, None if connection is None else str(connection))
+        return (str(table), metadata, None if connection is None else str(connection), None)
     uri = table_def.get("uri") or table_def.get("path")
     if not uri:
         return None
     own = {k: v for k, v in table_def.items() if k not in ("uri", "path")}
-    return (str(uri), {**file_defaults, **own}, None)
+    return (str(uri), {**file_defaults, **own}, None, None)
+
+
+def _file_from_spec(table_def: Dict[str, Any]) -> FileFromSpec:
+    """The settings of a file-from table definition, as written.
+
+    No checks here: the startup checks (``catalogs.check_file_from_route``)
+    refuse bad settings with a message that names the table.
+
+    Args:
+        table_def: A table definition with ``file_from``.
+
+    Returns:
+        The settings (missing ``values``/``params`` are empty).
+    """
+    return FileFromSpec(
+        catalog=table_def.get(TABLE_FILE_FROM_KEY),
+        values=table_def.get(TABLE_VALUES_KEY) or {},
+        params=table_def.get(TABLE_PARAMS_KEY) or {},
+        max_files=table_def.get(TABLE_MAX_FILES_KEY),
+    )
 
 
 def _route_matches_pattern(path: str, pattern: str) -> bool:

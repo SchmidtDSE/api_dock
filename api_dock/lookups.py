@@ -41,11 +41,16 @@ import itertools
 import logging
 import os
 import re
+import dataclasses
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, Iterator, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Set, Tuple, TYPE_CHECKING
 from urllib.parse import unquote
+
+if TYPE_CHECKING:
+    from api_dock.database_backends import DuckDBBackend
+    from api_dock.types import TableReference
 
 
 #
@@ -220,11 +225,14 @@ class LookupContext:
         config_dir: Base config directory.
         main_config: The main config (for remote lookups).
         duckdb_options: The ``settings.duckdb`` mapping, or None.
+        backend: The DuckDB backend SQL runs on, or None. With None, each
+            SQL run builds its own backend (startup and local runs).
     """
 
     config_dir: str
     main_config: Dict[str, Any] = field(default_factory=dict)
     duckdb_options: Any = None
+    backend: Optional["DuckDBBackend"] = None
 
 
 class LookupStore:
@@ -326,7 +334,8 @@ class LookupStore:
 
     def run(self,
             names: Optional[List[str]] = None,
-            validate: Optional[Callable[[], None]] = None) -> Dict[str, Any]:
+            validate: Optional[Callable[[], None]] = None,
+            backend: Optional["DuckDBBackend"] = None) -> Dict[str, Any]:
         """Run lookups and keep their rows if the resulting config is valid.
 
         Each lookup runs on its own; one that fails keeps its previous rows.
@@ -339,6 +348,10 @@ class LookupStore:
             names: Lookups to run (default: all).
             validate: Check of the whole config; raises if the new rows make it
                 invalid.
+            backend: The DuckDB backend SQL lookups run on, or None for a new
+                one per lookup (see lookup_backend). Given per run, not kept:
+                route mappers on one config directory share this store, and
+                each runs lookups on its own backend.
 
         Returns:
             Report: ``{"refreshed": [...], "failed": {name: message},
@@ -358,12 +371,15 @@ class LookupStore:
                 report["skipped"] = True
                 return report
             self._refreshing = True
+        context = self.context if backend is None else dataclasses.replace(
+            self.context, backend=backend
+        )
         try:
             candidates: Dict[str, List[Dict[str, Any]]] = {}
             now = time.time()
             for name in targets:
                 try:
-                    candidates[name] = run_lookup(self.specs[name], self.context)
+                    candidates[name] = run_lookup(self.specs[name], context)
                 except Exception as error:
                     message = _error_message(error)
                     report["failed"][name] = message
@@ -431,10 +447,8 @@ class LookupStore:
 
     def _next_run(self, name: str, spec: LookupSpec) -> float:
         result = self.results.get(name) or LookupResult()
-        if result.fetched_at is None:
-            # Never succeeded: retry after the interval from the last attempt.
-            return (result.attempted_at or 0.0) + (spec.refresh or 0.0)
-        return result.fetched_at + (spec.refresh or 0.0)
+        return next_refresh_time(spec.refresh or 0.0, result.fetched_at,
+                                 result.attempted_at) or 0.0
 
     def _trial(self, candidates: Dict[str, List[Dict[str, Any]]], now: float) -> "LookupStore":
         trial = LookupStore(self.config_dir)
@@ -470,6 +484,26 @@ def get_store(config_dir: Optional[str] = None) -> LookupStore:
             store = LookupStore(config_dir)
             _STORES[key] = store
         return store
+
+
+def next_refresh_time(refresh: Optional[float], fetched_at: Optional[float],
+                      attempted_at: Optional[float]) -> Optional[float]:
+    """When a lookup or catalog refreshes next.
+
+    Args:
+        refresh: Seconds between refreshes, or None.
+        fetched_at: Epoch seconds of the last success, or None.
+        attempted_at: Epoch seconds of the last attempt, or None.
+
+    Returns:
+        Epoch seconds: the interval after the last success, or after the last
+        attempt if it never succeeded. None when there is no interval.
+    """
+    if refresh is None:
+        return None
+    if fetched_at is None:
+        return (attempted_at or 0.0) + refresh
+    return fetched_at + refresh
 
 
 def parse_duration(value: Any, label: str = REFRESH_KEY) -> Optional[float]:
@@ -525,7 +559,7 @@ def parse_lookups(raw: Any, source: str) -> Dict[str, LookupSpec]:
             raise ValueError(f"{label}: names must be letters, digits and underscores")
         if not isinstance(entry, dict):
             raise ValueError(f"{label} must be a mapping")
-        specs[name] = _parse_lookup(name, entry, source, label)
+        specs[name] = parse_lookup_entry(name, entry, source, label)
     return specs
 
 
@@ -633,6 +667,146 @@ def run_lookup(spec: LookupSpec, context: LookupContext) -> List[Dict[str, Any]]
     if spec.kind == SQL_KEY:
         return _run_sql(spec, context)
     return _run_http(spec, context)
+
+
+def lookup_backend(context: LookupContext) -> "DuckDBBackend":
+    """The DuckDB backend an SQL lookup or catalog runs on.
+
+    Args:
+        context: Run context.
+
+    Returns:
+        ``context.backend``, or a new backend from ``settings.duckdb`` and the
+        static ``database.connections`` (lookups have not filled them yet).
+    """
+    if context.backend is not None:
+        return context.backend
+    from api_dock.database_backends import DuckDBBackend
+    from api_dock.database_config import (
+        load_static_shared_config,
+        SHARED_CONFIG_KEY,
+        SHARED_CONNECTIONS_KEY,
+    )
+
+    shared = load_static_shared_config(context.config_dir).get(SHARED_CONFIG_KEY) or {}
+    return DuckDBBackend(context.duckdb_options, shared.get(SHARED_CONNECTIONS_KEY) or {})
+
+
+def lookup_query(spec: LookupSpec, context: LookupContext
+                 ) -> Tuple[str, List[Optional[str]], List["TableReference"]]:
+    """Build the SQL of an SQL lookup (or catalog) from the static shared config.
+
+    Args:
+        spec: An SQL lookup.
+        context: Run context.
+
+    Returns:
+        (SQL, bound values, tables the SQL reads).
+    """
+    from api_dock.database_config import (
+        load_static_shared_config,
+        SCHEMA_GROUPS_KEY,
+        SHARED_CONFIG_KEY,
+    )
+    from api_dock.sql_builder import build_sql_query_with_tables
+    from api_dock.types import SqlContext
+
+    shared_file = load_static_shared_config(context.config_dir)
+    return build_sql_query_with_tables(
+        {SQL_KEY: spec.sql}, {}, shared_config=shared_file.get(SHARED_CONFIG_KEY) or {},
+        context=SqlContext(schema_groups=shared_file.get(SCHEMA_GROUPS_KEY) or {}),
+    )
+
+
+def parse_lookup_entry(name: str, entry: Dict[str, Any], source: str, label: str) -> LookupSpec:
+    """Parse and check one lookup entry (also the source part of a catalog).
+
+    Args:
+        name: Lookup or catalog name.
+        entry: Its mapping, without catalog-only keys.
+        source: The file that defines it (for messages).
+        label: Prefix for messages (e.g. "<file>: lookup 'k'").
+
+    Returns:
+        The LookupSpec.
+
+    Raises:
+        ValueError: If the entry is invalid.
+    """
+    sources = [key for key in SOURCE_KEYS if key in entry]
+    if len(sources) != 1:
+        raise ValueError(f"{label} needs exactly one of {', '.join(SOURCE_KEYS)}")
+    kind = sources[0]
+    allowed = COMMON_KEYS | {kind} | (HTTP_KEYS if kind != SQL_KEY else set())
+    if kind == REMOTE_KEY:
+        allowed = allowed | {VERSION_KEY}
+    unknown = sorted(set(entry) - allowed)
+    if unknown:
+        raise ValueError(f"{label}: unknown key(s) {', '.join(unknown)}")
+
+    spec = LookupSpec(name=name, source=source)
+    value = entry[kind]
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{label}: '{kind}' must be a non-empty string")
+    setattr(spec, kind, value.strip() if kind != SQL_KEY else value)
+    if kind == SQL_KEY:
+        from api_dock.sql_builder import VARIABLE_PATTERN
+        if VARIABLE_PATTERN.search(value):
+            raise ValueError(f"{label}: SQL can't use {{{{variables}}}}")
+    if VERSION_KEY in entry:
+        spec.version = str(entry[VERSION_KEY])
+    if PATH_KEY in entry:
+        if not isinstance(entry[PATH_KEY], str):
+            raise ValueError(f"{label}: '{PATH_KEY}' must be a string")
+        spec.path = entry[PATH_KEY]
+    for key in (PARAMS_KEY, HEADERS_KEY):
+        if key in entry:
+            if not isinstance(entry[key], dict):
+                raise ValueError(f"{label}: '{key}' must be a mapping")
+            setattr(spec, key, {str(k): v for k, v in entry[key].items()})
+    if ROWS_KEY in entry:
+        if not isinstance(entry[ROWS_KEY], str) or not entry[ROWS_KEY].strip():
+            raise ValueError(f"{label}: '{ROWS_KEY}' must be a dotted path like data.items")
+        spec.rows = entry[ROWS_KEY].strip()
+    if TIMEOUT_KEY in entry:
+        timeout = entry[TIMEOUT_KEY]
+        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout <= 0:
+            raise ValueError(f"{label}: '{TIMEOUT_KEY}' must be a positive number of seconds")
+        spec.timeout = float(timeout)
+    spec.refresh = parse_duration(entry.get(REFRESH_KEY), f"{label}: {REFRESH_KEY}")
+    required = entry.get(REQUIRED_KEY, False)
+    if not isinstance(required, bool):
+        raise ValueError(f"{label}: '{REQUIRED_KEY}' must be true or false")
+    spec.required = required
+    allow = entry.get(ALLOW_KEY) or []
+    if isinstance(allow, str):
+        allow = [allow]
+    if not isinstance(allow, list) or not all(isinstance(p, str) and p.strip() for p in allow):
+        raise ValueError(f"{label}: '{ALLOW_KEY}' must be a list of URI/URL prefixes")
+    spec.allow = [prefix.strip() for prefix in allow]
+    return spec
+
+
+def uri_problem(value: str, prefixes: List[str]) -> Optional[str]:
+    """What makes a URI unsafe to read, if anything.
+
+    Args:
+        value: The URI.
+        prefixes: Allowed prefixes.
+
+    Returns:
+        "has unsafe characters", "contains '..'", "doesn't start with an
+        allowed prefix", or None if the URI is safe.
+    """
+    if any(char in UNSAFE_URI_CHARACTERS or ord(char) < 32 or ord(char) == 127
+           for char in value):
+        return "has unsafe characters"
+    for text in (value, unquote(value), unquote(unquote(value))):
+        if ".." in text.replace("\\", "/").split("/"):
+            return "contains '..'"
+    if not any(_has_prefix(value, prefix) for prefix in prefixes):
+        return "doesn't start with an allowed prefix"
+    return None
 
 
 def has_templates(value: Any) -> bool:
@@ -901,80 +1075,9 @@ def file_key(path: str) -> Tuple[Any, ...]:
 #
 # INTERNAL
 #
-def _parse_lookup(name: str, entry: Dict[str, Any], source: str, label: str) -> LookupSpec:
-    sources = [key for key in SOURCE_KEYS if key in entry]
-    if len(sources) != 1:
-        raise ValueError(f"{label} needs exactly one of {', '.join(SOURCE_KEYS)}")
-    kind = sources[0]
-    allowed = COMMON_KEYS | {kind} | (HTTP_KEYS if kind != SQL_KEY else set())
-    if kind == REMOTE_KEY:
-        allowed = allowed | {VERSION_KEY}
-    unknown = sorted(set(entry) - allowed)
-    if unknown:
-        raise ValueError(f"{label}: unknown key(s) {', '.join(unknown)}")
-
-    spec = LookupSpec(name=name, source=source)
-    value = entry[kind]
-    if not isinstance(value, str) or not value.strip():
-        raise ValueError(f"{label}: '{kind}' must be a non-empty string")
-    setattr(spec, kind, value.strip() if kind != SQL_KEY else value)
-    if kind == SQL_KEY:
-        from api_dock.sql_builder import VARIABLE_PATTERN
-        if VARIABLE_PATTERN.search(value):
-            raise ValueError(f"{label}: lookup SQL can't use {{{{variables}}}}")
-    if VERSION_KEY in entry:
-        spec.version = str(entry[VERSION_KEY])
-    if PATH_KEY in entry:
-        if not isinstance(entry[PATH_KEY], str):
-            raise ValueError(f"{label}: '{PATH_KEY}' must be a string")
-        spec.path = entry[PATH_KEY]
-    for key in (PARAMS_KEY, HEADERS_KEY):
-        if key in entry:
-            if not isinstance(entry[key], dict):
-                raise ValueError(f"{label}: '{key}' must be a mapping")
-            setattr(spec, key, {str(k): v for k, v in entry[key].items()})
-    if ROWS_KEY in entry:
-        if not isinstance(entry[ROWS_KEY], str) or not entry[ROWS_KEY].strip():
-            raise ValueError(f"{label}: '{ROWS_KEY}' must be a dotted path like data.items")
-        spec.rows = entry[ROWS_KEY].strip()
-    if TIMEOUT_KEY in entry:
-        timeout = entry[TIMEOUT_KEY]
-        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout <= 0:
-            raise ValueError(f"{label}: '{TIMEOUT_KEY}' must be a positive number of seconds")
-        spec.timeout = float(timeout)
-    spec.refresh = parse_duration(entry.get(REFRESH_KEY), f"{label}: {REFRESH_KEY}")
-    required = entry.get(REQUIRED_KEY, False)
-    if not isinstance(required, bool):
-        raise ValueError(f"{label}: '{REQUIRED_KEY}' must be true or false")
-    spec.required = required
-    allow = entry.get(ALLOW_KEY) or []
-    if isinstance(allow, str):
-        allow = [allow]
-    if not isinstance(allow, list) or not all(isinstance(p, str) and p.strip() for p in allow):
-        raise ValueError(f"{label}: '{ALLOW_KEY}' must be a list of URI/URL prefixes")
-    spec.allow = [prefix.strip() for prefix in allow]
-    return spec
-
-
 def _run_sql(spec: LookupSpec, context: LookupContext) -> List[Dict[str, Any]]:
-    from api_dock.database_backends import DuckDBBackend
-    from api_dock.database_config import (
-        load_static_shared_config,
-        SCHEMA_GROUPS_KEY,
-        SHARED_CONFIG_KEY,
-        SHARED_CONNECTIONS_KEY,
-    )
-    from api_dock.sql_builder import build_sql_query_with_tables
-    from api_dock.types import SqlContext
-
-    shared_file = load_static_shared_config(context.config_dir)
-    shared = shared_file.get(SHARED_CONFIG_KEY) or {}
-    sql, values, tables = build_sql_query_with_tables(
-        {SQL_KEY: spec.sql}, {}, shared_config=shared,
-        context=SqlContext(schema_groups=shared_file.get(SCHEMA_GROUPS_KEY) or {}),
-    )
-    backend = DuckDBBackend(context.duckdb_options, shared.get(SHARED_CONNECTIONS_KEY) or {})
-    columns, rows = backend._execute_in_thread(sql, values, tables)
+    sql, values, tables = lookup_query(spec, context)
+    columns, rows = lookup_backend(context)._execute_in_thread(sql, values, tables)
     return [dict(zip(columns, (_json_safe(v) for v in row))) for row in rows]
 
 
@@ -1121,20 +1224,9 @@ def _check_allowed(value: Any, lookups: List[str], store: LookupStore,
             raise ValueError(
                 f"lookup '{name}' fills {location}, so it needs an 'allow' list of prefixes"
             )
-        _check_uri_value(value, prefixes, name, location)
-
-
-def _check_uri_value(value: str, prefixes: List[str], name: str, location: str) -> None:
-    if any(char in UNSAFE_URI_CHARACTERS or ord(char) < 32 or ord(char) == 127
-           for char in value):
-        raise RowTemplateError(f"{location} {value!r} from lookup '{name}' has unsafe characters")
-    for text in (value, unquote(value), unquote(unquote(value))):
-        if ".." in text.replace("\\", "/").split("/"):
-            raise RowTemplateError(f"{location} {value!r} from lookup '{name}' contains '..'")
-    if not any(_has_prefix(value, prefix) for prefix in prefixes):
-        raise RowTemplateError(
-            f"{location} {value!r} from lookup '{name}' doesn't start with an allowed prefix"
-        )
+        problem = uri_problem(value, prefixes)
+        if problem is not None:
+            raise RowTemplateError(f"{location} {value!r} from lookup '{name}' {problem}")
 
 
 def _has_prefix(value: str, prefix: str) -> bool:
